@@ -31,8 +31,10 @@ Music Manager                                502 pistes · 34 albums
 - **Importer des pistes** depuis un fichier CSV (export Spotify/Deezer/playlist)
 - **Identifier la bibliotheque** : lier vos morceaux Apple Music a Deezer pour enrichir les metadonnees
 - **Corriger les metadonnees** : titre, artiste, album, pochette HD (3000x3000)
+- **Réinitialiser toutes les pochettes** : reappliquer en une fois la pochette de reference a toutes les pistes identifiees
 - **Completer les albums** : importer les pistes manquantes d'albums partiels
-- **Trouver les doublons** : detecter et supprimer les morceaux en double
+- **Fusionner les albums** : rattacher jusqu'a trois pistes locales d'une edition a un album deja present apres verification par ISRC, proposer les editions ambiguës et signaler les editions proches
+- **Trouver les doublons** : detecter les copies exactes et les versions proches a verifier (acoustique, live, remaster...)
 - **Modifier une piste** : changer d'edition, de pochette, re-telecharger l'audio
 - **Exporter une playlist** : sauvegarder vos playlists Apple Music en CSV
 - **Widget bureau** (optionnel) : recherche, import et lecture depuis le bureau, via Ubersicht

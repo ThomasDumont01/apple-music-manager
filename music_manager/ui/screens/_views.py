@@ -63,3 +63,7 @@ class View(Enum):
     COMPLETING = "completing"
     COMPLETING_PROGRESS = "completing_progress"
 
+    # Merge albums
+    MERGING_SCAN = "merging_scan"
+    MERGING = "merging"
+    MERGING_PROGRESS = "merging_progress"

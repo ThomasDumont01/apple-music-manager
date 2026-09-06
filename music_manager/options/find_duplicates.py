@@ -1,7 +1,7 @@
 """Find and manage duplicate tracks in library."""
 
 from music_manager.core.io import load_json, save_json
-from music_manager.core.normalize import first_artist, normalize
+from music_manager.core.normalize import first_artist, normalize, prepare_title
 from music_manager.services.apple import (
     delete_tracks,
     list_playlists_with_tracks,
@@ -17,10 +17,14 @@ def find_duplicates(tracks_store: Tracks) -> list[list[dict]]:
 
     Only considers tracks with deezer_id and status != 'failed'.
 
-    Three-level grouping:
+    Four-level grouping:
     1. Same deezer_id → definite duplicate
     2. Same ISRC → merge groups (same recording)
     3. Same normalize(title) + normalize(first_artist) → merge if ISRCs don't conflict
+    4. Same base title + primary artist → possible duplicate to review.  For
+       example, ``Colors`` and ``Colors (Acoustic)`` have different ISRCs,
+       so they are never treated as an automatic match, but the user can
+       decide whether to keep both.
     """
     tracks = tracks_store.all()
     groups: dict[str, list[dict]] = {}
@@ -33,6 +37,7 @@ def find_duplicates(tracks_store: Tracks) -> list[list[dict]]:
 
     _merge_by_isrc(groups)
     _merge_by_title_artist(groups)
+    _merge_by_near_title_artist(groups)
 
     return [group for group in groups.values() if len(group) >= 2]
 
@@ -206,6 +211,47 @@ def _merge_by_title_artist(groups: dict[str, list[dict]]) -> None:
     for source, target in merges:
         if source in groups and target in groups:
             groups[target].extend(groups.pop(source))
+
+
+def _merge_by_near_title_artist(groups: dict[str, list[dict]]) -> None:
+    """Merge close title variants into an explicitly marked review group.
+
+    ``prepare_title`` strips trailing parenthetical qualifiers, making
+    ``Colors`` and ``Colors (Acoustic)`` share the ``colors`` base title.
+    We only join *different* displayed titles: two identical titles with
+    conflicting ISRCs retain the existing conservative behaviour.  Different
+    ISRCs are intentional here because alternate recordings normally have
+    their own ISRC; the UI therefore never recommends a version or deletes
+    anything until the user chooses.
+    """
+    candidates: dict[str, dict[str, set[str]]] = {}
+
+    for key, entries in groups.items():
+        for entry in entries:
+            title = entry.get("title", "")
+            title_norm = normalize(title)
+            base_title = prepare_title(title)
+            artist_norm = normalize(first_artist(entry.get("artist", "")))
+            if not title_norm or not base_title or not artist_norm:
+                continue
+            bucket_key = f"{base_title}||{artist_norm}"
+            candidates.setdefault(bucket_key, {}).setdefault(key, set()).add(title_norm)
+
+    for variants_by_group in candidates.values():
+        if len(variants_by_group) < 2:
+            continue
+        title_variants = set().union(*variants_by_group.values())
+        if len(title_variants) < 2:
+            continue
+
+        active_keys = [key for key in variants_by_group if key in groups]
+        if len(active_keys) < 2:
+            continue
+        target = active_keys[0]
+        for source in active_keys[1:]:
+            groups[target].extend(groups.pop(source))
+        for entry in groups[target]:
+            entry["_possible_duplicate"] = True
 
 
 def _isrc_conflict(group_a: list[dict], group_b: list[dict]) -> bool:

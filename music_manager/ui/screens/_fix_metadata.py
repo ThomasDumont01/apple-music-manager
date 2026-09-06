@@ -19,6 +19,94 @@ else:
 class FixMetadataMixin(_MixinBase):
     """Fix-metadata feature methods for MenuScreen."""
 
+    def _start_reset_all_covers(self) -> None:
+        """Refresh all covers linked to a known Deezer album."""
+        from music_manager.ui.text import (  # noqa: PLC0415
+            RESET_COVERS_RUNNING,
+            RESET_COVERS_TITLE,
+        )
+
+        self._return_to = "tools"
+        self._view = "resetting_covers"
+        self._set_header(render_sub_header(RESET_COVERS_TITLE))
+        self._set_body(render_help(f"\n  {RESET_COVERS_RUNNING}", with_newline=False))
+        self._set_help("")
+        self._reset_all_covers()
+
+    def _render_reset_covers_progress(self, current: int, total: int, album: str) -> None:
+        """Show progress while the bulk cover update runs."""
+        from rich.text import Text as RichText  # noqa: PLC0415
+
+        from music_manager.ui.styles import BLUE  # noqa: PLC0415
+        from music_manager.ui.text import RESET_COVERS_RUNNING  # noqa: PLC0415
+
+        pct = current / total if total else 0
+        bar_width = 30
+        filled = int(bar_width * pct)
+        bar = "█" * filled + "░" * (bar_width - filled)
+        body = RichText()
+        body.append(f"\n  {RESET_COVERS_RUNNING}  ", style="dim")
+        body.append(f"[{bar}]", style=f"bold {BLUE}")
+        body.append(f"  {current}/{total}\n", style="dim")
+        if album:
+            body.append(f"  {album}\n", style="dim")
+        self._set_body(body)
+
+    @work(thread=True)
+    def _reset_all_covers(self) -> None:
+        """Apply every cached official cover in a background thread."""
+        from music_manager.options.reset_covers import reset_all_covers  # noqa: PLC0415
+
+        if not (self._tracks_store and self._albums_store):
+            self.app.call_from_thread(self._show_reset_covers_summary, None)
+            return
+
+        try:
+            result = reset_all_covers(
+                self._tracks_store,
+                self._albums_store,
+                apple_store=self.app.apple,  # type: ignore[attr-defined]
+                on_progress=lambda current, total, album: self.app.call_from_thread(
+                    self._render_reset_covers_progress, current, total, album
+                ),
+            )
+        except Exception:  # noqa: BLE001
+            result = None
+        self.app.call_from_thread(self._show_reset_covers_summary, result)
+
+    def _show_reset_covers_summary(self, result: object) -> None:
+        """Display the bulk-cover outcome."""
+        from rich.text import Text as RichText  # noqa: PLC0415
+
+        from music_manager.ui.text import RESET_COVERS_TITLE  # noqa: PLC0415
+
+        self._view = "summary"
+        self._set_header(render_sub_header(RESET_COVERS_TITLE))
+        body = RichText()
+        if result is None:
+            body.append("\n  Impossible de mettre à jour les pochettes.\n", style="red")
+        else:
+            albums_updated = result.albums_updated  # type: ignore[attr-defined]
+            tracks_updated = result.tracks_updated  # type: ignore[attr-defined]
+            tracks_skipped = result.tracks_skipped  # type: ignore[attr-defined]
+            albums_failed = result.albums_failed  # type: ignore[attr-defined]
+            body.append(f"\n  {CHECK}  ", style="green")
+            body.append(
+                f"{tracks_updated} piste(s), {albums_updated} album(s) mis à jour\n"
+            )
+            if tracks_skipped:
+                body.append(
+                    f"  {tracks_skipped} piste(s) sans album Deezer ignorée(s)\n",
+                    style="dim",
+                )
+            if albums_failed:
+                body.append(
+                    f"  {albums_failed} album(s) sans pochette disponible ou en échec\n",
+                    style="yellow",
+                )
+        self._set_body(body)
+        self._set_help(HELP_BACK, with_newline=False)
+
     def _start_fix_metadata(self) -> None:
         """Launch fix-metadata: scan divergences in background."""
         from music_manager.ui.text import FIX_SCANNING, FIX_TITLE  # noqa: PLC0415

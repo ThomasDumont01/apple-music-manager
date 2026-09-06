@@ -170,6 +170,13 @@ class MenuScreenCore(_Base):
         self._complete_cursor = 0
         self._complete_actions: list[str] = []
 
+        # Album-merge state
+        self._merge_candidates: list = []
+        self._merge_related_editions: list = []
+        self._merge_checks: list[bool] = []
+        self._merge_cursor = 0
+        self._merge_actions: list[str] = []
+
         # Duplicates state
         self._dup_groups: list[list[dict]] = []
         self._dup_best: list[int] = []
@@ -562,6 +569,11 @@ class MenuScreenCore(_Base):
             self._complete_cursor = (self._complete_cursor + direction) % total
             self._refresh_complete_body()
             return
+        if self._view == "merging":
+            total = len(self._merge_candidates) + len(self._merge_actions)
+            self._merge_cursor = (self._merge_cursor + direction) % total
+            self._refresh_merge_body()
+            return
         if self._view == "cookies_prompt":
             self._cookies_move(direction)
             return
@@ -636,6 +648,9 @@ class MenuScreenCore(_Base):
         if self._view == "completing":
             self._complete_select()
             return
+        if self._view == "merging":
+            self._merge_select()
+            return
         if self._view in ("cookies_prompt", "cookies_wait_login"):
             self._cookies_select()
             return
@@ -689,7 +704,17 @@ class MenuScreenCore(_Base):
         if item is None:
             return
         key, _ = item
-        if key in ("fix", "duplicates", "modify", "identify", "import_all", "complete", "export"):
+        if key in (
+            "fix",
+            "reset_covers",
+            "duplicates",
+            "modify",
+            "identify",
+            "import_all",
+            "complete",
+            "merge_albums",
+            "export",
+        ):
             from music_manager.core.logger import log_event  # noqa: PLC0415
 
             log_event("option_selected", option=key)
@@ -706,10 +731,14 @@ class MenuScreenCore(_Base):
             self._start_import(key[4:])
         elif key == "fix":
             self._start_fix_metadata()
+        elif key == "reset_covers":
+            self._start_reset_all_covers()
         elif key == "duplicates":
             self._start_duplicates()
         elif key == "complete":
             self._start_complete()
+        elif key == "merge_albums":
+            self._start_merge_albums()
         elif key == "export":
             self._start_export()
         elif key == "modify":
@@ -739,6 +768,9 @@ class MenuScreenCore(_Base):
                     self._complete_cursor
                 ]
                 self._refresh_complete_body()
+        elif self._view == "merging":
+            if self._merge_cursor < len(self._merge_candidates):
+                self._merge_select()
         elif self._view == "fixing":
             if self._fix_cursor < len(self._fix_unique_indices):
                 self._fix_checks[self._fix_cursor] = not self._fix_checks[self._fix_cursor]
@@ -750,6 +782,27 @@ class MenuScreenCore(_Base):
             all_checked = all(self._complete_checks)
             self._complete_checks = [not all_checked] * len(self._complete_checks)
             self._refresh_complete_body()
+        elif self._view == "merging":
+            verified_indices = [
+                index
+                for index, candidate in enumerate(self._merge_candidates)
+                if candidate.kind == "verified"
+            ]
+            all_verified_checked = bool(verified_indices) and all(
+                self._merge_checks[index] for index in verified_indices
+            )
+            if all_verified_checked:
+                self._merge_checks = [False] * len(self._merge_checks)
+            else:
+                selected_apple_ids: set[str] = set()
+                self._merge_checks = []
+                for index, candidate in enumerate(self._merge_candidates):
+                    if index not in verified_indices or candidate.apple_id in selected_apple_ids:
+                        self._merge_checks.append(False)
+                        continue
+                    self._merge_checks.append(True)
+                    selected_apple_ids.add(candidate.apple_id)
+            self._refresh_merge_body()
         elif self._view == "exporting":
             all_checked = all(self._export_checks)
             self._export_checks = [not all_checked] * len(self._export_checks)
@@ -893,6 +946,11 @@ class MenuScreenCore(_Base):
             return
         elif self._view == "completing":
             self._switch_view("tools")
+            return
+        elif self._view == "merging":
+            self._switch_view("tools")
+            return
+        elif self._view in ("merging_scan", "merging_progress"):
             return
         elif self._view in ("cookies_prompt", "cookies_wait_login"):
             self._cookies_answer = False  # type: ignore[attr-defined]

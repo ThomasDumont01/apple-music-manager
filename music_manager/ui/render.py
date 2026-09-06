@@ -3,6 +3,8 @@
 Change these to adjust how things look without touching logic.
 """
 
+from typing import Any
+
 from rich.cells import cell_len
 from rich.text import Text
 
@@ -10,6 +12,9 @@ from music_manager.core.models import PendingTrack
 from music_manager.ui.styles import BLUE, CHECK, COL, CROSS, MARKER, MARKER_EMPTY, SEP, SKIP, WARN
 from music_manager.ui.text import (
     ACTION_LABELS,
+    MERGE_RELATED_SECTION,
+    MERGE_REVIEW_SECTION,
+    MERGE_VERIFIED_SECTION,
     REASON_LABELS,
     REVIEW_EDITION,
     STATUS_LABELS,
@@ -744,6 +749,90 @@ def render_complete_albums(
     return body
 
 
+# ── Merge albums ───────────────────────────────────────────────────────────
+
+
+def render_album_merges(
+    candidates: list,
+    related_editions: list,
+    checks: list[bool],
+    cursor: int,
+    actions: list[str],
+) -> Text:
+    """Render categorized album editions, with actions only for exact ISRC matches."""
+    body = Text()
+    body.append("\n")
+    candidate_count = len(candidates)
+
+    sections = (
+        (MERGE_VERIFIED_SECTION, "verified"),
+        (MERGE_REVIEW_SECTION, "review"),
+    )
+    for section_title, kind in sections:
+        indices = [index for index, candidate in enumerate(candidates) if candidate.kind == kind]
+        if not indices:
+            continue
+        body.append(f"  {section_title}\n", style=f"bold {BLUE}")
+        for index in indices:
+            _render_album_merge_candidate(body, candidates[index], checks[index], index == cursor)
+
+    if related_editions:
+        body.append(f"\n  {MERGE_RELATED_SECTION}\n", style=f"bold {BLUE}")
+        for edition in related_editions:
+            source_count = f"{edition.source_local}/{edition.source_total} pistes"
+            target_count = f"{edition.target_local}/{edition.target_total} pistes"
+            body.append(f"       {edition.source_album}", style="dim")
+            if edition.source_artist:
+                body.append(f" — {edition.source_artist}", style="dim")
+            body.append(f"  ({source_count})\n", style="dim")
+            body.append(f"       → {edition.target_album}", style="dim")
+            if edition.target_artist:
+                body.append(f" — {edition.target_artist}", style="dim")
+            body.append(f"  ({target_count})\n", style="dim")
+
+    body.append(f"\n  {SEP * 3}\n", style="dim")
+    for index, action in enumerate(actions):
+        active = candidate_count + index == cursor
+        marker = MARKER if active else MARKER_EMPTY
+        if active:
+            body.append(f"  {marker}", style=f"bold {BLUE}")
+            body.append(action, style=f"bold {BLUE}")
+        else:
+            body.append(f"  {marker}{action}")
+        body.append("\n")
+    return body
+
+
+def _render_album_merge_candidate(
+    body: Text,
+    candidate: Any,
+    checked: bool,
+    active: bool,
+) -> None:
+    """Append one actionable exact-ISRC album merge with its selection marker."""
+    marker = MARKER if active else MARKER_EMPTY
+    check = f"[{'x' if checked else ' '}]"
+    title = candidate.title
+    artist = candidate.artist
+    source = candidate.source_album
+    target = candidate.target_album
+    target_artist = candidate.target_artist
+    target_count = f"{candidate.target_local}/{candidate.target_total} pistes"
+
+    if active:
+        body.append(f"  {marker}", style=f"bold {BLUE}")
+        body.append(f"{check} {title}", style=f"bold {BLUE}")
+    else:
+        body.append(f"  {marker}{check} {title}")
+    if artist:
+        body.append(f" — {artist}", style="dim")
+    body.append("\n")
+    body.append(f"       {source}  →  {target}", style="dim")
+    if target_artist:
+        body.append(f" — {target_artist}", style="dim")
+    body.append(f"  ({target_count})\n", style="dim")
+
+
 def render_complete_summary(imported: int, failed: int) -> Text:
     """Complete albums summary."""
     txt = Text()
@@ -866,6 +955,10 @@ def render_duplicate_group(
 
     # Numbered separator
     body.append_text(render_review_separator(idx, total))
+    if any(entry.get("_possible_duplicate") for entry in group):
+        from music_manager.ui.text import DUP_NEAR_MATCH  # noqa: PLC0415
+
+        body.append(f"  {WARN}  {DUP_NEAR_MATCH}\n\n", style="yellow")
 
     for ei, entry in enumerate(group):
         is_active = ei == cursor

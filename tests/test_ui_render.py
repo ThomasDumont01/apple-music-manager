@@ -3,6 +3,7 @@
 from music_manager.core.models import PendingTrack
 from music_manager.ui.render import (
     pad_to,
+    render_album_merges,
     render_batch_decision,
     render_complete_albums,
     render_complete_summary,
@@ -323,6 +324,60 @@ def test_render_duplicate_group() -> None:
     assert "Art" in plain
     assert "recommandé" in plain
     assert "Passer" in plain
+
+
+def test_render_album_merges() -> None:
+    """Album merge categories distinguish verified, manual, and related editions."""
+
+    class Candidate:
+        title = "Colors"
+        artist = "Halsey"
+        source_album = "Colors (Single)"
+        target_album = "Badlands"
+        target_artist = "Halsey"
+        target_local = 2
+        target_total = 3
+        kind = "verified"
+
+    class ReviewCandidate(Candidate):
+        kind = "review"
+
+    class RelatedEdition:
+        source_album = "Badlands"
+        source_artist = "Halsey"
+        source_local = 1
+        source_total = 11
+        target_album = "Badlands (Deluxe Edition)"
+        target_artist = "Halsey"
+        target_local = 2
+        target_total = 15
+
+    txt = render_album_merges(
+        [Candidate(), ReviewCandidate()],
+        [RelatedEdition()],
+        [True, False],
+        0,
+        ["Fusionner", "Retour"],
+    )
+    plain = str(txt)
+    assert "Colors (Single)" in plain
+    assert "Badlands" in plain
+    assert "2/3 pistes" in plain
+    assert "Fusions vérifiées" in plain
+    assert "Éditions à choisir" in plain
+    assert "Éditions proches" in plain
+
+
+def test_render_duplicate_group_marks_near_title_candidates() -> None:
+    """Close versions clearly require a review before any deletion."""
+    group = [
+        {"title": "Colors", "artist": "Halsey", "_possible_duplicate": True},
+        {"title": "Colors (Acoustic)", "artist": "Halsey", "_possible_duplicate": True},
+    ]
+
+    txt = render_duplicate_group(group, -1, 2, 1, 1, ["Passer", "Ignorer"])
+
+    assert "Versions proches" in str(txt)
 
 
 def test_render_duplicates_summary() -> None:

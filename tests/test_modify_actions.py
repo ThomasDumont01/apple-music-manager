@@ -369,3 +369,70 @@ def test_change_album_edition_all_same_isrc(
 
     result = change_album_edition(album_tracks, 2, _paths(tmp_path), tracks, albums)
     assert result.success is True
+
+
+@patch(f"{_PATCH_APL}.update_tracks_batch")
+@patch(f"{_PATCH_MOD}._apply_edition_cover")
+@patch(f"{_PATCH_IMP}.cleanup_covers")
+@patch(f"{_PATCH_RES}.fetch_album_with_cover")
+@patch(f"{_PATCH_RES}.deezer_get")
+@patch(f"{_PATCH_RES}.get_album_tracklist")
+def test_change_album_edition_uses_isrc_when_edition_titles_differ(
+    mock_tl, mock_dz, mock_album, mock_clean, mock_cover, mock_batch, tmp_path
+) -> None:
+    """A single can join its album even when the edition changes the title."""
+    tracks = Tracks(str(tmp_path / "t.json"))
+    tracks.add(
+        "A1",
+        {
+            "title": "Colors (Single)",
+            "artist": "Halsey",
+            "album": "Colors (Single)",
+            "isrc": "SAME1",
+        },
+    )
+    albums = Albums(str(tmp_path / "a.json"))
+    mock_album.return_value = {
+        "title": "Badlands",
+        "album_artist": "Halsey",
+        "genre": "Pop",
+        "release_date": "2015-08-28",
+        "total_tracks": 11,
+        "total_discs": 1,
+        "cover_url": "https://cover.jpg",
+    }
+    mock_tl.return_value = [{"id": 99, "title": "Colors", "isrc": "SAME1"}]
+    mock_dz.return_value = {
+        "id": 99,
+        "isrc": "SAME1",
+        "title": "Colors",
+        "artist": {"name": "Halsey"},
+        "track_position": 8,
+        "disk_number": 1,
+    }
+
+    result = change_album_edition(
+        [
+            TrackMatch(
+                apple_id="A1",
+                title="Colors (Single)",
+                artist="Halsey",
+                album="Colors (Single)",
+                isrc="SAME1",
+                deezer_id=101,
+            )
+        ],
+        2,
+        _paths(tmp_path),
+        tracks,
+        albums,
+    )
+
+    assert result.success is True
+    updated = tracks.get_by_apple_id("A1")
+    assert updated is not None
+    assert updated["title"] == "Colors"
+    assert updated["album"] == "Badlands"
+    assert updated["album_id"] == 2
+    assert mock_batch.call_args.args[0]["A1"]["title"] == "Colors"
+    mock_cover.assert_called_once()

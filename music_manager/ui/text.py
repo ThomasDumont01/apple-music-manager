@@ -10,7 +10,9 @@ from music_manager.ui.styles import BLUE
 TOOLS_ITEMS: list[tuple[str, str] | None] = [
     ("modify", "Modifier une piste"),
     ("complete", "Compléter les albums"),
+    ("merge_albums", "Fusionner les albums"),
     ("fix", "Corriger les métadonnées"),
+    ("reset_covers", "Réinitialiser toutes les pochettes"),
     ("duplicates", "Trouver les doublons"),
     ("export", "Exporter une playlist"),
     None,
@@ -78,6 +80,8 @@ FIX_SCANNING = "Analyse des métadonnées..."
 FIX_APPLY = "Appliquer la sélection"
 FIX_SKIP = "Passer cet album"
 FIX_IGNORE = "Ignorer définitivement"
+RESET_COVERS_TITLE = "Réinitialiser toutes les pochettes"
+RESET_COVERS_RUNNING = "Mise à jour de toutes les pochettes..."
 
 FIELD_LABELS: dict[str, str] = {
     "title": "Titre",
@@ -139,6 +143,7 @@ HELP_TEXT = f"""\
 
   [{BLUE}]Identifier[/]  [dim]lier la bibliothèque à Deezer[/]
   [{BLUE}]Compléter[/]   [dim]pistes manquantes d'un album[/]
+[{BLUE}]Fusionner[/]   [dim]rattacher les pistes aux bonnes éditions[/]
   [{BLUE}]Corriger[/]    [dim]pochettes, genres, numéros[/]
   [{BLUE}]Modifier[/]    [dim]édition, pochette, métadonnées[/]
   [{BLUE}]Doublons[/]    [dim]trouver et gérer les copies[/]
@@ -263,6 +268,18 @@ COMPLETE_BACK = "Retour"
 
 HELP_COMPLETE = "↑↓  naviguer    espace  cocher/décocher    a  tout    ⏎  compléter"
 HELP_COMPLETE_PROGRESS = "  complétion en cours..."
+
+# ── Merge albums labels ───────────────────────────────────────────────────
+
+MERGE_TITLE = "Fusionner les albums"
+MERGE_SCANNING = "Recherche des singles et EP courts à rattacher..."
+MERGE_NONE_FOUND = "Aucune fusion d'album proposée."
+MERGE_APPLY = "Fusionner la sélection"
+MERGE_BACK = "Retour"
+MERGE_VERIFIED_SECTION = "Fusions vérifiées"
+MERGE_REVIEW_SECTION = "Éditions à choisir"
+MERGE_RELATED_SECTION = "Éditions proches — à vérifier"
+HELP_MERGE = "↑↓  naviguer    espace  cocher/décocher    a  vérifiées    ⏎  sélectionner"
 RATE_LIMIT_WAIT = "Limite YouTube atteinte — nouvel essai dans {wait}…"
 RATE_LIMIT_REASON = "{reason} — nouvel essai dans {wait}…"
 
@@ -300,6 +317,7 @@ DUP_TITLE = "Trouver les doublons"
 DUP_NO_IDENTIFIED = "Aucune piste identifiée."
 DUP_NONE_FOUND = "Aucun doublon trouvé."
 DUP_KEEP = "Garder cette version"
+DUP_NEAR_MATCH = "Versions proches — à vérifier avant suppression"
 DUP_SKIP = "Passer"
 DUP_IGNORE = "Ignorer définitivement"
 DUP_REMOVING = "Suppression en cours..."

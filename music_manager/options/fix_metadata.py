@@ -184,44 +184,46 @@ def find_all_divergences(
                     Divergence(apple_id, field_name, str(local_val), str(deezer_val))
                 )
 
-        # Add cover divergence if artwork missing or low quality
+        # Add a cover divergence if any track lacks artwork or has a bad
+        # embedded image.  This used to inspect only the first track's file,
+        # which missed a lone low-resolution/wrong cover inside an album.
         if album_group.cover_url:
-            first_apple_id = entries_list[0][0]
-            first_lib = library.get(first_apple_id, _EMPTY_ENTRY)
-            cover_local = ""
-            needs_cover = False
+            remote_dimensions: tuple[int, int] | None = None
+            for apple_id, entry in entries_list:
+                lib_entry = library.get(apple_id, _EMPTY_ENTRY)
+                cover_local = ""
+                needs_cover = not lib_entry.has_artwork
 
-            if any(not library.get(aid, _EMPTY_ENTRY).has_artwork for aid, _ in entries_list):
-                needs_cover = True  # Missing artwork
-            else:
-                # Use tracks_store file_path (synced at launch) over Apple cache
-                first_entry = tracks.get(first_apple_id, {})
-                cover_fp = first_entry.get("file_path") or first_lib.file_path
-                if cover_fp and not os.path.isfile(cover_fp):
-                    cover_fp = ""  # File moved/deleted — skip cover check
-                cw, ch = get_cover_dimensions(cover_fp) if cover_fp else (0, 0)
-                if cw == 0 and cover_fp:
-                    # Cover unreadable by mutagen — propose fix
-                    needs_cover = True
-                elif cw < 1000 or ch < 1000 or cw != ch:
-                    # Only propose if a different cover URL exists AND is better
-                    stored_url = tracks.get(first_apple_id, {}).get("cover_url", "")
-                    if stored_url != album_group.cover_url:
-                        from music_manager.services.resolver import (  # noqa: PLC0415
-                            get_remote_cover_dimensions,
-                        )
+                if not needs_cover:
+                    # Prefer tracks.json's path (synced at launch) over the
+                    # Apple cache.  A moved/deleted file cannot be inspected.
+                    cover_fp = entry.get("file_path") or lib_entry.file_path
+                    if cover_fp and not os.path.isfile(cover_fp):
+                        cover_fp = ""
+                    cw, ch = get_cover_dimensions(cover_fp) if cover_fp else (0, 0)
+                    if cw == 0 and cover_fp:
+                        needs_cover = True  # unreadable embedded artwork
+                    elif cw < 1000 or ch < 1000 or cw != ch:
+                        if remote_dimensions is None:
+                            from music_manager.services.resolver import (  # noqa: PLC0415
+                                get_remote_cover_dimensions,
+                            )
 
-                        rw, rh = get_remote_cover_dimensions(album_group.cover_url)
+                            remote_dimensions = get_remote_cover_dimensions(album_group.cover_url)
+                        rw, rh = remote_dimensions
                         if rw > 0 and (rw * rh > cw * ch or (rw == rh and cw != ch)):
                             needs_cover = True
                             cover_local = f"{cw}x{ch}"
 
-            if needs_cover:
-                refusal_key = f"{first_apple_id}:cover"
-                if refusals.get(refusal_key) != album_group.cover_url:
-                    album_group.divergences.append(
-                        Divergence(first_apple_id, "cover", cover_local, album_group.cover_url)
-                    )
+                if not needs_cover:
+                    continue
+                refusal_key = f"{apple_id}:cover"
+                if refusals.get(refusal_key) == album_group.cover_url:
+                    continue
+                album_group.divergences.append(
+                    Divergence(apple_id, "cover", cover_local, album_group.cover_url)
+                )
+                break  # One album-level reset repairs every track in the album.
 
         if album_group.divergences:
             albums_divs[album_id] = album_group

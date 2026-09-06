@@ -135,6 +135,42 @@ def test_no_merge_conflicting_isrc(tmp_path: Path) -> None:
     assert find_duplicates(store) == []
 
 
+def test_near_title_versions_are_returned_for_manual_review(tmp_path: Path) -> None:
+    """Different editions are candidates, never silently treated as a match."""
+    store = Tracks(str(tmp_path / "tracks.json"))
+    store.add(
+        "A1",
+        {"title": "Colors", "artist": "Halsey", "deezer_id": 100, "isrc": "USAAA1"},
+    )
+    store.add(
+        "A2",
+        {
+            "title": "Colors (Acoustic)",
+            "artist": "Halsey",
+            "deezer_id": 200,
+            "isrc": "USBBB2",
+        },
+    )
+
+    groups = find_duplicates(store)
+
+    assert len(groups) == 1
+    assert {entry["_apple_id"] for entry in groups[0]} == {"A1", "A2"}
+    assert all(entry["_possible_duplicate"] is True for entry in groups[0])
+
+
+def test_near_title_versions_require_the_same_primary_artist(tmp_path: Path) -> None:
+    """A title variant by another artist is not a duplicate candidate."""
+    store = Tracks(str(tmp_path / "tracks.json"))
+    store.add("A1", {"title": "Colors", "artist": "Halsey", "deezer_id": 100})
+    store.add(
+        "A2",
+        {"title": "Colors (Acoustic)", "artist": "Other Artist", "deezer_id": 200},
+    )
+
+    assert find_duplicates(store) == []
+
+
 def test_merge_one_has_isrc(tmp_path: Path) -> None:
     """Same title+artist, one has ISRC, other doesn't → merged (no conflict)."""
     store = Tracks(str(tmp_path / "tracks.json"))

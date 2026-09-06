@@ -474,27 +474,37 @@ def change_album_edition(
     if not tracklist:
         return ModifyResult(error="album_tracklist_empty")
 
-    # Pre-build title indexes (normalize + prepare_title for fallback)
+    # Pre-build ISRC + title indexes.  ISRC is the strongest match and is
+    # used by the album-merge tool when moving a single into a full album.
     dz_by_norm: dict[str, dict] = {}
     dz_by_prep: dict[str, dict] = {}
+    dz_by_isrc: dict[str, dict] = {}
     for dz_trk in tracklist:
         dz_title = dz_trk.get("title", "")
         dz_by_norm[normalize(dz_title)] = dz_trk
         dz_by_prep[prepare_title(dz_title)] = dz_trk
+        dz_isrc = (dz_trk.get("isrc") or "").upper()
+        if dz_isrc:
+            dz_by_isrc[dz_isrc] = dz_trk
 
     # Match local tracks to new album tracks by title
     total = len(album_tracks)
     imported = 0
     skipped = 0
     unmatched: list[TrackMatch] = []
+    metadata_only_ids: list[str] = []
 
     for i, local in enumerate(album_tracks):
         if on_progress:
             on_progress(i, total, local.title)
 
-        # Match: exact normalize → prepare_title → startswith (Deezer subtitle)
+        # Match: ISRC → exact normalize → prepare_title → startswith
+        # (Deezer subtitle).  The ISRC path lets a single be moved even when
+        # that edition spells its title differently on the full album.
         norm_local = normalize(local.title)
-        dz_match = dz_by_norm.get(norm_local)
+        dz_match = dz_by_isrc.get((local.isrc or "").upper())
+        if not dz_match:
+            dz_match = dz_by_norm.get(norm_local)
         if not dz_match:
             dz_match = dz_by_prep.get(prepare_title(local.title))
         if not dz_match:
@@ -519,6 +529,8 @@ def change_album_edition(
             from music_manager.services.apple import update_tracks_batch  # noqa: PLC0415
 
             updates = {
+                "title": full.get("title", ""),
+                "artist": full.get("artist", {}).get("name", ""),
                 "album": album_data.get("title", ""),
                 "album_id": new_album_id,
                 "album_artist": album_data.get("album_artist", ""),
@@ -533,6 +545,10 @@ def change_album_edition(
             tracks_store.update(local.apple_id, updates)
             # Update Apple Music metadata too
             apple_fields: dict = {}
+            if updates.get("title"):
+                apple_fields["title"] = updates["title"]
+            if updates.get("artist"):
+                apple_fields["artist"] = updates["artist"]
             if updates.get("album"):
                 apple_fields["album"] = updates["album"]
             if updates.get("album_artist"):
@@ -543,6 +559,7 @@ def change_album_edition(
                 apple_fields["track_number"] = int(updates["track_number"])
             if apple_fields:
                 update_tracks_batch({local.apple_id: apple_fields})
+            metadata_only_ids.append(local.apple_id)
             skipped += 1
             continue
 
@@ -559,6 +576,7 @@ def change_album_edition(
 
         imported += 1
 
+    _apply_edition_cover(metadata_only_ids, album_data, tracks_store, paths)
     cleanup_covers(paths.tmp_dir)
     tracks_store.save()
 
@@ -569,6 +587,40 @@ def change_album_edition(
         return ModifyResult(success=True)
 
     return ModifyResult(success=True, unmatched=unmatched)
+
+
+def _apply_edition_cover(
+    apple_ids: list[str],
+    album_data: dict,
+    tracks_store: Tracks,
+    paths: Paths,
+) -> None:
+    """Give metadata-only edition changes the target album's cover too."""
+    cover_url = album_data.get("cover_url", "")
+    if not apple_ids or not cover_url:
+        return
+
+    from music_manager.services.apple import set_artwork_batch  # noqa: PLC0415
+    from music_manager.services.resolver import download_cover_file  # noqa: PLC0415
+    from music_manager.services.tagger import write_cover  # noqa: PLC0415
+
+    cover_path = download_cover_file(cover_url, paths.tmp_dir, "cover_edition_change")
+    if not cover_path:
+        return
+    import os  # noqa: PLC0415
+
+    try:
+        for apple_id in apple_ids:
+            entry = tracks_store.get_by_apple_id(apple_id) or {}
+            file_path = entry.get("file_path", "")
+            if file_path and os.path.isfile(file_path):
+                write_cover(file_path, cover_path)
+        set_artwork_batch(apple_ids, cover_path)
+    finally:
+        try:
+            os.unlink(cover_path)
+        except OSError:
+            pass
 
 
 def change_cover_album(

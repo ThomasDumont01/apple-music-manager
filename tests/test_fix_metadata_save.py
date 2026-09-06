@@ -121,6 +121,85 @@ def test_missing_cover_detected(tmp_path) -> None:
     assert cover_divs[0].deezer_value == "https://cover.jpg"
 
 
+@patch("music_manager.services.resolver.get_remote_cover_dimensions", return_value=(3000, 3000))
+@patch(
+    "music_manager.options.fix_metadata.get_cover_dimensions",
+    side_effect=[(3000, 3000), (600, 600)],
+)
+def test_low_quality_cover_on_nonfirst_track_is_detected(
+    _mock_local_dims, _mock_remote_dims, tmp_path
+) -> None:
+    """A single bad cover is enough to propose resetting its whole album."""
+    tracks, albums = _make_stores(tmp_path)
+    first_audio = tmp_path / "one.m4a"
+    second_audio = tmp_path / "two.m4a"
+    first_audio.write_bytes(b"audio")
+    second_audio.write_bytes(b"audio")
+    tracks.update("A1", {"file_path": str(first_audio)})
+    tracks.add(
+        "A2",
+        {
+            "title": "Second",
+            "artist": "Artist",
+            "album": "Album",
+            "deezer_id": 124,
+            "album_id": 456,
+            "file_path": str(second_audio),
+        },
+    )
+    album = albums.get(456)
+    assert album is not None
+    album["_tracklist"].append(
+        {
+            "id": 124,
+            "title": "Second",
+            "track_position": 2,
+            "disk_number": 1,
+            "artist": {"name": "Artist"},
+        }
+    )
+    albums.put(456, album)
+
+    apple = MagicMock(spec=Apple)
+    apple.get_all.return_value = {
+        "A1": LibraryEntry(
+            apple_id="A1",
+            title="Song",
+            artist="Artist",
+            album="Album",
+            genre="Pop",
+            year="2020",
+            track_number=1,
+            disk_number=1,
+            total_tracks=10,
+            album_artist="Artist",
+            has_artwork=True,
+            file_path=str(first_audio),
+        ),
+        "A2": LibraryEntry(
+            apple_id="A2",
+            title="Second",
+            artist="Artist",
+            album="Album",
+            genre="Pop",
+            year="2020",
+            track_number=2,
+            disk_number=1,
+            total_tracks=10,
+            album_artist="Artist",
+            has_artwork=True,
+            file_path=str(second_audio),
+        ),
+    }
+
+    divs = find_all_divergences(tracks, albums, apple, str(tmp_path / "prefs.json"))
+
+    cover_divs = [d for d in divs[0].divergences if d.field_name == "cover"]
+    assert len(cover_divs) == 1
+    assert cover_divs[0].apple_id == "A2"
+    assert cover_divs[0].local_value == "600x600"
+
+
 @patch("music_manager.options.fix_metadata.get_cover_dimensions", return_value=(3000, 3000))
 def test_existing_cover_no_divergence(mock_dims, tmp_path) -> None:
     """Track with artwork and good cover dimensions → no divergence."""

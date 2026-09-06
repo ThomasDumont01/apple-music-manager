@@ -12,6 +12,7 @@ from music_manager.ui.screens._fix_metadata import FixMetadataMixin
 from music_manager.ui.screens._identify import IdentifyMixin
 from music_manager.ui.screens._import import ImportMixin
 from music_manager.ui.screens._maintenance import MaintenanceMixin
+from music_manager.ui.screens._merge_albums import MergeAlbumsMixin
 from music_manager.ui.screens._modify import ModifyMixin
 from music_manager.ui.screens._preview import PreviewMixin
 from music_manager.ui.screens._review import ReviewMixin
@@ -23,6 +24,7 @@ class MenuScreen(
     IdentifyMixin,
     ModifyMixin,
     FixMetadataMixin,
+    MergeAlbumsMixin,
     DuplicatesMixin,
     CompleteMixin,
     ExportMixin,

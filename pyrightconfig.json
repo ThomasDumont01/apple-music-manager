@@ -1,0 +1,7 @@
+{
+  "include": ["music_manager", "tests"],
+  "venvPath": ".",
+  "venv": ".venv",
+  "pythonVersion": "3.13",
+  "pythonPlatform": "Darwin"
+}

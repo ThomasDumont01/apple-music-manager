@@ -62,7 +62,12 @@ class DuplicatesMixin(_MixinBase):
             return
 
         self._dup_groups = groups
-        self._dup_best = [best_version(group) for group in groups]
+        # Near title matches (e.g. standard vs acoustic version) are only
+        # candidates.  Do not preselect a deletion target or recommend one.
+        self._dup_best = [
+            -1 if any(entry.get("_possible_duplicate") for entry in group) else best_version(group)
+            for group in groups
+        ]
         self._dup_idx = 0
         self._dup_cursor = 0
         self._dup_pl_groups = pl_groups
@@ -103,8 +108,11 @@ class DuplicatesMixin(_MixinBase):
             return
 
         self._view = "duplicates"
-        self._dup_cursor = self._dup_best[self._dup_idx]
         group = self._dup_groups[self._dup_idx]
+        best_idx = self._dup_best[self._dup_idx]
+        # Default to "Passer" for a possible duplicate: selecting an entry
+        # deletes the others, so that decision must always be deliberate.
+        self._dup_cursor = len(group) if best_idx < 0 else best_idx
         actions = [DUP_SKIP, DUP_IGNORE]
 
         self._dup_actions = actions
@@ -112,7 +120,7 @@ class DuplicatesMixin(_MixinBase):
         self._set_body(
             render_duplicate_group(
                 group,
-                self._dup_best[self._dup_idx],
+                best_idx,
                 self._dup_cursor,
                 self._dup_idx + 1,
                 len(self._dup_groups),
