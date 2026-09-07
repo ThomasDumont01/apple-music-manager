@@ -14,7 +14,11 @@ from music_manager.core.config import Paths
 from music_manager.core.normalize import first_artist, is_match, normalize, prepare_title
 from music_manager.options.modify_track import ModifyResult, TrackMatch, change_album_edition
 from music_manager.services.albums import Albums
-from music_manager.services.resolver import fetch_album_with_cover, get_album_tracklist
+from music_manager.services.resolver import (
+    fetch_album_with_cover,
+    get_album_tracklist,
+    is_unwanted_collection_album,
+)
 from music_manager.services.tracks import Tracks
 
 _MAX_SOURCE_LOCAL_TRACKS = 3
@@ -178,9 +182,7 @@ def find_album_merge_scan(
                 candidate_pairs.add(frozenset({source.album_id, target.album_id}))
                 continue
             review_targets = [
-                target
-                for target in targets
-                if _is_manual_review_target(source, target)
+                target for target in targets if _is_manual_review_target(source, target)
             ]
             for target in sorted(review_targets, key=_target_sort_key):
                 review.append(_make_candidate(apple_id, entry, source, target, "review"))
@@ -272,7 +274,7 @@ def _isrc(data: dict) -> str:
 def _is_preferred_target(entry: dict, target: _AlbumInfo) -> bool:
     """Return whether an exact-ISRC target is a safe album edition choice."""
     track_artist = str(entry.get("artist") or "")
-    if not track_artist or _is_compilation_artist(target.artist):
+    if not track_artist or is_unwanted_collection_album(target.title, target.artist):
         return False
     return is_match(first_artist(track_artist), first_artist(target.artist), "artist")
 
@@ -369,10 +371,9 @@ def _is_manual_review_target(source: _AlbumInfo, target: _AlbumInfo) -> bool:
     """Keep unanchored choices limited to plausible alternate album editions."""
     if source.total_tracks <= _MAX_SOURCE_LOCAL_TRACKS:
         return True
-    return (
-        _same_album_artist(source, target)
-        and _edition_base_title(source.title) == _edition_base_title(target.title)
-    )
+    return _same_album_artist(source, target) and _edition_base_title(
+        source.title
+    ) == _edition_base_title(target.title)
 
 
 def _edition_base_title(title: str) -> str:

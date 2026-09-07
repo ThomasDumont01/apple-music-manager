@@ -58,7 +58,51 @@ _COMPILATION_ARTISTS = frozenset(
     }
 )
 
-
+# These titles describe editorial catch-all collections, not an artist's own
+# release. They should remain searchable, but must not be the default choice
+# above a proper album edition. This deliberately does *not* include an
+# artist's "Greatest Hits": that can still be a legitimate desired release.
+_GENERIC_COMPILATION_ALBUM_HINTS = (
+    "compilation",
+    "various artists",
+    "80s hits",
+    "90s hits",
+    "00s hits",
+    "70s hits",
+    "60s hits",
+    "hits of the",
+    "best hits",
+    "top hits",
+)
+_ANTHOLOGY_ALBUM_HINTS = (
+    "greatest hits",
+    "greatest songs",
+    "best of",
+    "best songs",
+    "anthology",
+    "the essential",
+    "essentials",
+    "all time greatest",
+    "very best",
+    "collection",
+    "ultimate collection",
+    "complete collection",
+    "complete recordings",
+    "definitive collection",
+)
+_SOUNDTRACK_ALBUM_HINTS = (
+    "soundtrack",
+    "bande originale",
+    "original motion picture",
+    "music from the motion picture",
+    "music from the film",
+    "music from season",
+    "music from the series",
+    "music from the tv",
+    "television series",
+    "film score",
+    "original score",
+)
 class _RateLimiter:
     """Sliding-window rate limiter shared by every thread hitting one API.
 
@@ -860,6 +904,45 @@ def resolve_by_isrc(isrc: str, albums_store: Albums) -> Track | None:
     return build_track(data, album_data)
 
 
+def is_soundtrack_album(title: str) -> bool:
+    """Return whether a release looks like an official film/TV soundtrack."""
+    name = normalize(title)
+    return any(hint in name for hint in _SOUNDTRACK_ALBUM_HINTS)
+
+
+def is_unwanted_collection_album(
+    title: str,
+    album_artist: str = "",
+    *,
+    preserve_soundtracks: bool = True,
+) -> bool:
+    """Return whether a release is a generic compilation or anthology.
+
+    Soundtracks are intentionally protected by default: a multi-artist film
+    release is often the artistically correct home for a score or soundtrack
+    cue, unlike an editorial decade collection.
+    """
+    name = normalize(title)
+    artist = normalize(album_artist)
+    if preserve_soundtracks and is_soundtrack_album(title):
+        return False
+    if artist in _COMPILATION_ARTISTS:
+        return True
+    if any(hint in name for hint in _GENERIC_COMPILATION_ALBUM_HINTS):
+        return True
+    if any(hint in name for hint in _ANTHOLOGY_ALBUM_HINTS):
+        return True
+    # French and English decade collections, e.g. "Années 80" / "80s".
+    return any(marker in name for marker in ("annees 80", "annees 90", "80s", "90s"))
+
+
+def _is_generic_compilation_album(album: dict) -> bool:
+    """Compatibility wrapper for raw Deezer ``album`` payloads."""
+    artist_obj = album.get("artist") or {}
+    artist_name = artist_obj.get("name", "") if isinstance(artist_obj, dict) else artist_obj
+    return is_unwanted_collection_album(str(album.get("title") or ""), str(artist_name or ""))
+
+
 def search_deezer_free(query: str, limit: int = 10) -> list[dict]:
     """Free-text Deezer search — no title/artist filtering.
 
@@ -877,7 +960,16 @@ def search_deezer_free(query: str, limit: int = 10) -> list[dict]:
     if not data:
         return []
     raw = data.get("data", [])
-    return raw if isinstance(raw, list) else []
+    if not isinstance(raw, list):
+        return []
+
+    # Deezer already supplies a relevance order, so preserve it within each
+    # group. Generic compilations are merely moved below normal releases —
+    # never removed — so a user can still explicitly choose one.
+    return sorted(
+        raw,
+        key=lambda item: _is_generic_compilation_album(item.get("album") or {}),
+    )
 
 
 def search_deezer_playlists(query: str, limit: int = 10) -> list[dict]:
@@ -996,6 +1088,9 @@ def _build_playlist_track_entry(item: dict) -> dict:
     cover = album_obj.get("cover_medium") or album_obj.get("cover") or ""
     return {
         "isrc": _extract_isrc(item),
+        # Keep the precise Deezer edition until import. The same ISRC can be
+        # present on a single, an album and several compilations.
+        "deezer_id": int(item.get("id") or 0),
         "title": str(item.get("title") or ""),
         "artist": str(artist_obj.get("name") or ""),
         "cover_url": str(cover),
@@ -1060,6 +1155,11 @@ def search_editions(title: str, artist: str) -> list[dict]:
             item_title = item.get("title", "")
             if normalize(item_title) != norm_title and prepare_title(item_title) != base_title:
                 continue
+            # A title alone is too weak: covers of famous songs otherwise
+            # show up as editions. The query already contains the artist, so
+            # enforce it here as the standard resolver does elsewhere.
+            if not is_match(primary, item.get("artist", {}).get("name", ""), "artist"):
+                continue
             seen_isrc.add(isrc)
             alb = item.get("album", {})
             results.append(
@@ -1068,6 +1168,7 @@ def search_editions(title: str, artist: str) -> list[dict]:
                     "title": item_title,
                     "artist": item.get("artist", {}).get("name", ""),
                     "album": alb.get("title", ""),
+                    "album_artist": alb.get("artist", {}).get("name", ""),
                     "isrc": isrc,
                     "total_tracks": alb.get("nb_tracks", 0),
                     "preview": item.get("preview", ""),
@@ -1075,7 +1176,17 @@ def search_editions(title: str, artist: str) -> list[dict]:
                 }
             )
 
-    return results
+    # Studio/original releases lead the picker; generic decade collections
+    # remain available at the end instead of being silently discarded.
+    return sorted(
+        results,
+        key=lambda item: (
+            _is_generic_compilation_album(
+                {"title": item.get("album", ""), "artist": item.get("album_artist", "")}
+            ),
+            normalize(item.get("title", "")) != norm_title,
+        ),
+    )
 
 
 def search_album_editions(
@@ -1116,9 +1227,11 @@ def search_album_editions(
                 or prepare_title(album_title) == prepare_title(alb_title)
             ):
                 continue
-            # Artist must match
-            is_compilation = normalize(alb_artist) in _COMPILATION_ARTISTS
-            if not is_compilation and not is_match(primary, alb_artist, "artist"):
+            # Album editions must belong to the same artist. Accepting
+            # "Various Artists" here is what previously made 80s-style
+            # compilations appear as plausible replacement albums.
+            is_compilation = _is_generic_compilation_album(alb)
+            if is_compilation or not is_match(primary, alb_artist, "artist"):
                 continue
             seen_ids.add(alb_id)
 
@@ -1143,7 +1256,31 @@ def search_album_editions(
                 }
             )
 
-    return results
+    # Keep an artist's plain/original album ahead of named reissues while
+    # preserving Deezer's order among otherwise equivalent editions.
+    return sorted(
+        results,
+        key=lambda item: (
+            normalize(item.get("title", "")) != normalize(album_title),
+            _is_named_reissue(item.get("title", "")),
+        ),
+    )
+
+
+def _is_named_reissue(title: str) -> bool:
+    """Return True for suffixes that usually denote a secondary reissue."""
+    name = normalize(title)
+    return any(
+        marker in name
+        for marker in (
+            "deluxe",
+            "remaster",
+            "anniversary",
+            "expanded",
+            "special edition",
+            "bonus edition",
+        )
+    )
 
 
 def get_remote_cover_dimensions(cover_url: str) -> tuple[int, int]:
@@ -1300,8 +1437,9 @@ def _record_deezer_failure(endpoint: str, duration_ms: int, detail: str) -> None
     if detail.isdigit():
         _log_deezer(endpoint, duration_ms, int(detail))
     else:
-        _log_deezer(endpoint, duration_ms, 200 if detail == "quota" else 0,
-                    error=True, exc_type=detail)
+        _log_deezer(
+            endpoint, duration_ms, 200 if detail == "quota" else 0, error=True, exc_type=detail
+        )
     if fails == _CIRCUIT_BREAKER_THRESHOLD:
         _log_circuit_breaker(fails)
 

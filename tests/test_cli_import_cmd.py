@@ -3,7 +3,7 @@
 import json
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import pytest
 
@@ -61,6 +61,13 @@ def test_parse_isrcs_returns_empty_for_no_valid_input() -> None:
     assert import_cmd._parse_isrcs(",,;,;") == []
 
 
+def test_parse_deezer_ids_keeps_positions_and_rejects_invalid_values() -> None:
+    """The optional widget ids cannot shift onto another selected track."""
+    assert import_cmd._parse_deezer_ids(
+        "42,bad,99,123", "FRABC1234567,not-an-isrc,USUM71916175,FRABC1234567"
+    ) == [42, 99]
+
+
 def test_main_rejects_invalid_isrc_list(env: Paths) -> None:
     """If nothing parses, exit with EXIT_INVALID."""
     code = import_cmd.main(["NOT-VALID-INPUT"])
@@ -109,6 +116,17 @@ def test_detach_returns_immediately(env: Paths) -> None:
     assert code == import_cmd.EXIT_OK
 
 
+def test_detach_forwards_selected_deezer_ids(env: Paths) -> None:
+    """The detached worker receives the exact editions selected in the widget."""
+    with patch("music_manager.cli.import_cmd.subprocess.Popen") as mock_popen:
+        code = import_cmd.main(["FRABC1234567", "--deezer-ids", "4242", "--detach"])
+
+    assert code == import_cmd.EXIT_OK
+    cmd = mock_popen.call_args.args[0]
+    assert "--deezer-ids" in cmd
+    assert "4242" in cmd
+
+
 # ── Run logic ──────────────────────────────────────────────────────────────
 
 
@@ -139,6 +157,53 @@ def test_run_writes_running_then_done_status(env: Paths) -> None:
     assert status["total"] == 2
     completed_isrcs = [c["isrc"] for c in status["completed"]]
     assert completed_isrcs == ["FRABC1234567", "USUM71916175"]
+
+
+def test_widget_import_preserves_the_selected_deezer_edition(env: Paths) -> None:
+    """A selected Deezer id wins over the ambiguous ISRC endpoint."""
+
+    def fake_import(track: Track, _paths, _tracks, _albums):
+        track.apple_id = "AP_SELECTED"
+        return None
+
+    selected = _track("FRABC1234567")
+    selected.album = "The Chosen Album"
+    with (
+        patch("music_manager.cli.import_cmd.resolve_by_id", return_value=selected) as by_id,
+        patch("music_manager.cli.import_cmd.resolve_by_isrc") as by_isrc,
+        patch("music_manager.pipeline.importer.import_resolved_track", side_effect=fake_import),
+        patch("music_manager.cli.import_cmd.init_logger"),
+        patch("music_manager.cli.import_cmd.configure_resolver"),
+    ):
+        code = import_cmd.main(["FRABC1234567", "--deezer-ids", "4242"])
+
+    assert code == import_cmd.EXIT_OK
+    by_id.assert_called_once_with(4242, ANY)
+    by_isrc.assert_not_called()
+
+
+def test_widget_import_falls_back_when_selected_id_has_another_isrc(env: Paths) -> None:
+    """A stale id must never import an unrelated song."""
+
+    def fake_import(track: Track, _paths, _tracks, _albums):
+        track.apple_id = "AP_FALLBACK"
+        return None
+
+    wrong = _track("USUM71916175")
+    with (
+        patch("music_manager.cli.import_cmd.resolve_by_id", return_value=wrong),
+        patch(
+            "music_manager.cli.import_cmd.resolve_by_isrc",
+            return_value=_track("FRABC1234567"),
+        ) as by_isrc,
+        patch("music_manager.pipeline.importer.import_resolved_track", side_effect=fake_import),
+        patch("music_manager.cli.import_cmd.init_logger"),
+        patch("music_manager.cli.import_cmd.configure_resolver"),
+    ):
+        code = import_cmd.main(["FRABC1234567", "--deezer-ids", "4242"])
+
+    assert code == import_cmd.EXIT_OK
+    by_isrc.assert_called_once()
 
 
 def test_run_records_unresolved_isrc_as_failed(env: Paths) -> None:

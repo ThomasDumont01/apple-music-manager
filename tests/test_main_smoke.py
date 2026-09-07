@@ -60,7 +60,7 @@ def test_first_launch_creates_app(
     mock_app = MagicMock()
     mock_app_cls.return_value = mock_app
 
-    main()
+    main([])
 
     mock_choose.assert_called_once()
     mock_save.assert_called_once()
@@ -106,7 +106,7 @@ def test_subsequent_launch_loads_stores(
     mock_app = MagicMock()
     mock_app_cls.return_value = mock_app
 
-    main()
+    main([])
 
     # Stores should be loaded (not None)
     mock_tracks.assert_called_once()
@@ -124,7 +124,7 @@ def test_subsequent_launch_loads_stores(
 def test_user_cancels_root_exits_cleanly(mock_macos, mock_load, mock_choose) -> None:
     """User cancels data root picker → sys.exit(0), no crash."""
     with pytest.raises(SystemExit) as exc_info:
-        main()
+        main([])
     assert exc_info.value.code == 0
 
 
@@ -135,7 +135,7 @@ def test_user_cancels_root_exits_cleanly(mock_macos, mock_load, mock_choose) -> 
 def test_non_macos_exits_with_message(mock_macos) -> None:
     """Non-macOS → exit with French error message."""
     with pytest.raises(SystemExit) as exc_info:
-        main()
+        main([])
     assert "macOS" in str(exc_info.value)
 
 
@@ -149,7 +149,7 @@ def test_disk_full_exits_with_french_error(mock_macos, mock_load, mock_folders) 
     """Disk full / permissions → exit with French error message."""
     os.makedirs("/tmp/test_mm", exist_ok=True)
     with pytest.raises(SystemExit) as exc_info:
-        main()
+        main([])
     assert "Impossible" in str(exc_info.value)
 
 
@@ -184,7 +184,7 @@ def test_app_crash_logs_and_exits(
 
     with patch("music_manager.core.logger.log_event") as mock_log:
         with pytest.raises(SystemExit) as exc_info:
-            main()
+            main([])
         assert "Erreur fatale" in str(exc_info.value)
         # session_start, crash, session_end all logged
         crash_calls = [c for c in mock_log.call_args_list if c[0][0] == "crash"]
@@ -250,4 +250,4 @@ def test_keyboard_interrupt_silent_exit(
     mock_app_cls.return_value = mock_app
 
     # Should NOT raise SystemExit — just return silently
-    main()
+    main([])

@@ -46,12 +46,13 @@ from music_manager.services.apple import (
     set_playlist_artwork,
 )
 from music_manager.services.resolver import configure as configure_resolver
-from music_manager.services.resolver import resolve_by_isrc
+from music_manager.services.resolver import resolve_by_id, resolve_by_isrc
 from music_manager.services.tracks import Tracks
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
 _ISRC_RE = re.compile(r"^[A-Z0-9]{12}$")
+_DEEZER_ID_RE = re.compile(r"^[1-9][0-9]{0,18}$")
 
 # Übersicht spawns widget commands with a minimal PATH (/usr/bin:/bin), so the
 # Python subprocess that calls `yt-dlp` and `ffmpeg` can't find them. We
@@ -85,6 +86,12 @@ def main(args: list[str]) -> int:
         help="comma-separated ISRC list (e.g. FRABC1234567,USUM71916175)",
     )
     parser.add_argument(
+        "--deezer-ids",
+        default="",
+        help="optional comma-separated Deezer track ids, aligned with the ISRC list; "
+        "preserves the edition selected in the widget",
+    )
+    parser.add_argument(
         "--detach",
         action="store_true",
         help="spawn the import worker in background and return immediately",
@@ -115,6 +122,7 @@ def main(args: list[str]) -> int:
     parsed = parser.parse_args(args)
 
     isrcs = _parse_isrcs(parsed.isrcs)
+    deezer_ids = _parse_deezer_ids(parsed.deezer_ids, parsed.isrcs)
     if not isrcs:
         _emit({"status": "error", "reason": "no_valid_isrc"})
         sys.stderr.write("No valid ISRC provided.\n")
@@ -148,7 +156,14 @@ def main(args: list[str]) -> int:
         return EXIT_BUSY
 
     if parsed.detach:
-        _spawn_detached(parsed.isrcs, playlist_name, playlist_cover_url, run_id, parsed.force)
+        _spawn_detached(
+            parsed.isrcs,
+            playlist_name,
+            playlist_cover_url,
+            run_id,
+            parsed.force,
+            parsed.deezer_ids,
+        )
         _emit({"status": "started", "run_id": run_id, "total": len(isrcs)})
         return EXIT_OK
 
@@ -160,7 +175,13 @@ def main(args: list[str]) -> int:
     try:
         init_logger(paths.logs_path)
         code = _run_import(
-            paths, isrcs, playlist_name, playlist_cover_url, run_id, force=parsed.force
+            paths,
+            isrcs,
+            playlist_name,
+            playlist_cover_url,
+            run_id,
+            force=parsed.force,
+            deezer_ids=deezer_ids,
         )
     finally:
         release_lock(paths.widget_lock_path)
@@ -178,8 +199,15 @@ def _run_import(
     playlist_cover_url: str = "",
     run_id: str = "",
     force: bool = False,
+    deezer_ids: list[int] | None = None,
 ) -> int:
-    """Sequential import of every ISRC, with crash-safe status updates."""
+    """Sequential import of every ISRC, with crash-safe status updates.
+
+    ``deezer_ids`` is supplied by the widget for tracks chosen from a search
+    result. An ISRC identifies the recording, not one unique album edition;
+    retaining the selected track id prevents Deezer's ISRC endpoint from
+    silently swapping the chosen album for another release.
+    """
     config = load_config()
     configure_resolver(str(config.get("language") or "fr"))
     _configure_youtube(paths, config)
@@ -283,7 +311,10 @@ def _run_import(
                     continue
                 log_event("widget_import_stale_apple_id", isrc=isrc, apple_id=apple_id)
 
-            track = resolve_by_isrc(isrc, albums_store)
+            selected_deezer_id = (
+                deezer_ids[idx - 1] if deezer_ids and idx - 1 < len(deezer_ids) else 0
+            )
+            track = _resolve_widget_track(isrc, selected_deezer_id, albums_store)
             if track is None:
                 _record_failure(status, new_failures, isrc, "not_on_deezer", "not_on_deezer")
                 log_event("widget_import_failed", isrc=isrc, reason="not_on_deezer")
@@ -515,12 +546,49 @@ def _parse_isrcs(raw: str) -> list[str]:
     return isrcs
 
 
+def _parse_deezer_ids(raw: str, raw_isrcs: str) -> list[int]:
+    """Return safe, position-aligned Deezer ids, or zero for an absent id.
+
+    IDs remain optional to preserve the public ``import-isrcs`` command for
+    scripts and older widget copies. Invalid or missing values are never
+    shifted onto a different ISRC, including when an invalid ISRC is present
+    in the raw input: they simply fall back to the safe ISRC lookup for that
+    position.
+    """
+    id_tokens = (raw or "").split(",")
+    seen: set[str] = set()
+    ids: list[int] = []
+    for index, raw_isrc in enumerate((raw_isrcs or "").split(",")):
+        isrc = raw_isrc.strip().upper()
+        if not _ISRC_RE.match(isrc) or isrc in seen:
+            continue
+        seen.add(isrc)
+        token = id_tokens[index].strip() if index < len(id_tokens) else ""
+        ids.append(int(token) if _DEEZER_ID_RE.fullmatch(token) else 0)
+    return ids
+
+
+def _resolve_widget_track(isrc: str, deezer_id: int, albums_store: Albums):
+    """Resolve the exact search result, falling back safely to its ISRC.
+
+    The id arrives from Deezer search data, but it is still verified against
+    the requested ISRC before use. That check prevents a stale or malformed
+    widget payload from importing an unrelated song.
+    """
+    if deezer_id:
+        selected = resolve_by_id(deezer_id, albums_store)
+        if selected and selected.isrc.upper() == isrc.upper():
+            return selected
+    return resolve_by_isrc(isrc, albums_store)
+
+
 def _spawn_detached(
     raw_arg: str,
     playlist_name: str = "",
     playlist_cover_url: str = "",
     run_id: str = "",
     force: bool = False,
+    deezer_ids: str = "",
 ) -> None:
     """Re-spawn ourselves in a new session so the widget returns immediately."""
     cmd = [sys.executable, "-m", "music_manager", "import-isrcs", raw_arg]
@@ -530,6 +598,8 @@ def _spawn_detached(
         cmd.extend(["--playlist-cover-url", playlist_cover_url])
     if run_id:
         cmd.extend(["--run-id", run_id])
+    if deezer_ids:
+        cmd.extend(["--deezer-ids", deezer_ids])
     if force:
         cmd.append("--force")
     subprocess.Popen(  # noqa: S603

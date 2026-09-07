@@ -8,7 +8,8 @@ so the widget can show a preview list before kicking off the actual import
 Output schema (stable)::
 
     {"name": "Chill", "creator": "thomas", "nb_tracks": 42,
-     "tracks": [{"isrc": "FRABC1234567", "title": "Bad Guy",
+     "tracks": [{"isrc": "FRABC1234567", "deezer_id": 123,
+                 "title": "Bad Guy",
                  "artist": "Billie Eilish",
                  "cover_url": "https://...",
                  "preview_url": "https://...",

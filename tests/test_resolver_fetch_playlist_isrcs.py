@@ -111,6 +111,7 @@ def test_collects_tracks_when_isrc_present_inline() -> None:
     assert result["tracks"] == [
         {
             "isrc": "FRABC1234567",
+            "deezer_id": 1,
             "title": "A",
             "artist": "X",
             "cover_url": "https://e/a.jpg",
@@ -118,6 +119,7 @@ def test_collects_tracks_when_isrc_present_inline() -> None:
         },
         {
             "isrc": "USXYZ7654321",
+            "deezer_id": 2,
             "title": "B",
             "artist": "Y",
             "cover_url": "https://e/b.jpg",

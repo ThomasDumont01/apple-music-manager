@@ -14,6 +14,7 @@ from music_manager.services.resolver import (
     build_track,
     fetch_album_with_cover,
     get_album_tracklist,
+    is_unwanted_collection_album,
 )
 from music_manager.services.tracks import Tracks
 
@@ -54,6 +55,10 @@ def find_incomplete_albums(
     for album_id, entries in albums.items():
         album_data = fetch_album_with_cover(album_id, albums_store)
         if not album_data:
+            continue
+        if is_unwanted_collection_album(
+            str(album_data.get("title") or ""), str(album_data.get("artist") or "")
+        ):
             continue
 
         total = album_data.get("total_tracks", 0)
@@ -111,6 +116,11 @@ def complete_album(
 
     # Get album data + tracklist (cached in albums_store)
     album_data = fetch_album_with_cover(album_id, albums_store)
+    if is_unwanted_collection_album(
+        str((album_data or {}).get("title") or ""),
+        str((album_data or {}).get("artist") or ""),
+    ):
+        return result
     deezer_tracks = get_album_tracklist(album_id, albums_store)
     if not deezer_tracks:
         return result

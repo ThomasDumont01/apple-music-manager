@@ -531,6 +531,7 @@ def change_album_edition(
             updates = {
                 "title": full.get("title", ""),
                 "artist": full.get("artist", {}).get("name", ""),
+                "deezer_id": full.get("id", 0),
                 "album": album_data.get("title", ""),
                 "album_id": new_album_id,
                 "album_artist": album_data.get("album_artist", ""),
@@ -555,25 +556,34 @@ def change_album_edition(
                 apple_fields["album_artist"] = updates["album_artist"]
             if updates.get("genre"):
                 apple_fields["genre"] = updates["genre"]
+            if updates.get("release_date"):
+                apple_fields["year"] = str(updates["release_date"])[:4]
             if updates.get("track_number") is not None:
                 apple_fields["track_number"] = int(updates["track_number"])
+            if updates.get("disk_number") is not None:
+                apple_fields["disk_number"] = int(updates["disk_number"])
+            if updates.get("total_tracks") is not None:
+                apple_fields["total_tracks"] = int(updates["total_tracks"])
             if apple_fields:
                 update_tracks_batch({local.apple_id: apple_fields})
             metadata_only_ids.append(local.apple_id)
             skipped += 1
             continue
 
-        # Different ISRC → delete old first (avoids dedup blocking import)
-        tracks_store.remove(local.apple_id)
-        delete_tracks([local.apple_id])
-
-        # Import new version
+        # Different ISRC → import the replacement before removing the source.
+        # The importer does not deduplicate here, so deleting first only made
+        # a failed YouTube/Apple Music import permanently lose the original.
         track = build_track(full, album_data)
         pending = import_resolved_track(track, paths, tracks_store, albums_store)
         if pending:
             skipped += 1
             continue
 
+        # A successful import is now present in tracks.json. Only then remove
+        # the original Apple Music item and its old store entry.
+        if track.apple_id and track.apple_id != local.apple_id:
+            tracks_store.remove(local.apple_id)
+            delete_tracks([local.apple_id])
         imported += 1
 
     _apply_edition_cover(metadata_only_ids, album_data, tracks_store, paths)

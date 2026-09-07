@@ -91,8 +91,8 @@ def _print_usage() -> None:
         '  search "query" [--limit N]\n'
         '  search-playlists "query" [--limit N]\n'
         "  playlist-tracks DEEZER_PLAYLIST_ID [--max N]\n"
-        '  import-isrcs ISRC1,ISRC2,... [--playlist-name "Name"] [--detach]\n'
-        "               [--run-id ID] [--force]\n"
+        "  import-isrcs ISRC1,ISRC2,... [--deezer-ids ID1,ID2,...]\n"
+        '               [--playlist-name "Name"] [--detach] [--run-id ID] [--force]\n'
         "  import-status\n"
         "  import-failures [--clear]\n"
         "  play APPLE_ID\n"

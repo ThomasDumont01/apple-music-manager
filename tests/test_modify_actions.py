@@ -337,6 +337,38 @@ def test_change_album_edition_success(
     mock_del.assert_called_once_with(["A1"])
 
 
+@patch(f"{_PATCH_APL}.delete_tracks")
+@patch(f"{_PATCH_IMP}.import_resolved_track", return_value=PendingTrack(reason="youtube_failed"))
+@patch(
+    f"{_PATCH_RES}.build_track",
+    return_value=Track(isrc="NEW1", title="Song1", artist="Art", album="Target"),
+)
+@patch(f"{_PATCH_RES}.fetch_album_with_cover", return_value={"title": "Target"})
+@patch(
+    f"{_PATCH_RES}.deezer_get",
+    return_value={"id": 99, "isrc": "NEW1", "title": "Song1", "artist": {"name": "Art"}},
+)
+@patch(f"{_PATCH_RES}.get_album_tracklist", return_value=[{"id": 99, "title": "Song1"}])
+def test_change_album_edition_keeps_source_when_replacement_fails(
+    _tracklist, _deezer, _album, _build, _import, mock_delete, tmp_path
+) -> None:
+    """A failed replacement must not delete the original library track."""
+    tracks = Tracks(str(tmp_path / "t.json"))
+    tracks.add("A1", {"title": "Song1", "artist": "Art", "album": "Source", "isrc": "OLD1"})
+
+    result = change_album_edition(
+        [TrackMatch("A1", "Song1", "Art", "Source", "OLD1", 1)],
+        2,
+        _paths(tmp_path),
+        tracks,
+        Albums(str(tmp_path / "a.json")),
+    )
+
+    assert result.success is True
+    assert tracks.get_by_apple_id("A1") is not None
+    mock_delete.assert_not_called()
+
+
 @patch(f"{_PATCH_RES}.get_album_tracklist", return_value=[])
 def test_change_album_edition_empty_tracklist(mock_tl, tmp_path) -> None:
     """Empty tracklist → error."""

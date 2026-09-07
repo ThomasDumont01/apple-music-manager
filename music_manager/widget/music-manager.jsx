@@ -1343,12 +1343,25 @@ function MusicPanel({statusBlock, homeBlock}) {
   // a bien démarré. Toutes les variantes (stack, playlist, réessai) passent
   // par ici pour que l'échappement shell et le suivi du run_id soient
   // impossibles à oublier.
-  async function launchImport(isrcs, {playlistName = "", coverUrl = "", force = false} = {}) {
-    const clean = (isrcs || []).filter(Boolean)
+  async function launchImport(items, {playlistName = "", coverUrl = "", force = false} = {}) {
+    // Une recherche Deezer renvoie un ISRC (l'enregistrement) ET un id de
+    // piste (son édition/album précis). L'ISRC seul peut pointer vers une
+    // autre compilation lors de la résolution : on conserve donc les deux.
+    // Les chaînes restent acceptées pour les anciens statuts d'échec, qui ne
+    // contiennent historiquement qu'un ISRC.
+    const clean = (items || [])
+      .map(item => typeof item === "string" ? {isrc: item, deezer_id: 0} : item)
+      .filter(item => item && item.isrc)
     if (!clean.length) return false
-    // Les ISRC viennent d'une API externe : ils passent par le même
-    // échappement que le reste du fichier, jamais par concaténation brute.
-    let cmd = `${MM_RUN} import-isrcs ${escapeShellArg(clean.join(","))} --detach`
+    const isrcs = clean.map(item => item.isrc)
+    const deezerIds = clean.map(item => {
+      const id = Number(item.deezer_id)
+      return Number.isSafeInteger(id) && id > 0 ? id : 0
+    })
+    // Les valeurs viennent d'une API externe : elles passent toutes par le
+    // même échappement, jamais par concaténation brute.
+    let cmd = `${MM_RUN} import-isrcs ${escapeShellArg(isrcs.join(","))} --detach`
+    if (deezerIds.some(Boolean)) cmd += ` --deezer-ids ${escapeShellArg(deezerIds.join(","))}`
     if (playlistName) cmd += ` --playlist-name ${escapeShellArg(playlistName)}`
     if (coverUrl) cmd += ` --playlist-cover-url ${escapeShellArg(coverUrl)}`
     if (force) cmd += " --force"
@@ -1387,8 +1400,7 @@ function MusicPanel({statusBlock, homeBlock}) {
 
   async function doImport() {
     if (!stack.length) return
-    const isrcs = stack.map(t => t.isrc)
-    if (await launchImport(isrcs)) setStack([])
+    if (await launchImport(stack)) setStack([])
   }
 
   // Réessai explicite : `--force` court-circuite le délai anti-acharnement,
@@ -1447,7 +1459,7 @@ function MusicPanel({statusBlock, homeBlock}) {
       setPreviewPlaylist(null)
       return
     }
-    if (!(await launchImport(importable.map(t => t.isrc), _importTarget(preview)))) return
+    if (!(await launchImport(importable, _importTarget(preview)))) return
     setPreviewPlaylist(null)
     setQuery("")
     setMode("tracks")
@@ -1458,7 +1470,7 @@ function MusicPanel({statusBlock, homeBlock}) {
   // sourceMode === "classic", auquel cas on n'ajoute pas à une playlist).
   async function launchPlaylistSelection(preview) {
     if (!stack.length) return
-    if (!(await launchImport(stack.map(t => t.isrc), _importTarget(preview)))) return
+    if (!(await launchImport(stack, _importTarget(preview)))) return
     setStack([])
     setPreviewPlaylist(null)
     setQuery("")
@@ -1800,4 +1812,3 @@ export const render = ({output}) => {
 
   return <MusicPanel statusBlock={statusBlock} homeBlock={homeBlock}/>
 }
-

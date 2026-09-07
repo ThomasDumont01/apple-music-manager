@@ -63,3 +63,17 @@ def test_search_free_handles_unexpected_payload_shape() -> None:
         return_value={"data": "broken"},
     ):
         assert search_deezer_free("q") == []
+
+
+def test_search_free_demotes_generic_compilations_without_hiding_them() -> None:
+    """Editorial decade collections stay selectable, but never lead by default."""
+    payload = {
+        "data": [
+            {"id": 1, "title": "Song", "album": {"title": "The 80s Hits"}},
+            {"id": 2, "title": "Song", "album": {"title": "Artist Album"}},
+        ]
+    }
+    with patch("music_manager.services.resolver.deezer_get", return_value=payload):
+        result = search_deezer_free("song")
+
+    assert [item["id"] for item in result] == [2, 1]

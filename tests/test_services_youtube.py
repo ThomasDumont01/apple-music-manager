@@ -151,7 +151,8 @@ def test_search_empty_stdout(mock_run: MagicMock, mock_log: MagicMock) -> None:
 )
 def test_search_timeout_returns_empty(mock_run: MagicMock) -> None:
     """Subprocess timeout → empty list."""
-    assert search_by_isrc("ISRC1") == []
+    with patch.multiple(_PATCH, **_NO_THROTTLE):
+        assert search_by_isrc("ISRC1") == []
 
 
 @patch(f"{_PATCH}.log_event")
