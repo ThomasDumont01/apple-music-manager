@@ -208,3 +208,18 @@ def test_cancel_label_explains_apple_music_import() -> None:
     assert "Apple Music termine l'import…" in source
     assert source.count("? cancellingLabel(status)") == 2  # import card + Découverte card
     assert '{cancelling ? "Annulation…"' not in source
+
+
+def test_widget_retry_sends_retry_flag() -> None:
+    """Regression: only "Réessayer" may send the recorded-playlist signal."""
+    source = _source()
+    retry_fn = source[source.index("async function retryFailed") :]
+    retry_fn = retry_fn[: retry_fn.index("\n  }\n")]
+    assert "retry: true" in retry_fn and "force: true" in retry_fn
+    assert 'if (retry) cmd += " --retry"' in source
+    # The plain stack import and the preview import never send it.
+    assert source.count("retry: true") == 1
+
+
+def test_widget_labels_playlist_add_failed() -> None:
+    assert 'playlist_add_failed: "Importé, mais pas ajouté à la playlist"' in _source()

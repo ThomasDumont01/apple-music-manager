@@ -90,6 +90,21 @@ def clear_failures(path: str, isrcs: list[str] | None = None) -> None:
     _write(path, kept)
 
 
+def retag_failures(path: str, isrcs: list[str], playlist: str) -> None:
+    """Point the stored failures of ``isrcs`` at ``playlist`` (``at`` unchanged)."""
+    targets = {isrc.strip().upper() for isrc in isrcs if isrc.strip()}
+    if not targets or not playlist:
+        return
+    entries = load_failures(path)
+    changed = False
+    for entry in entries:
+        if str(entry.get("isrc") or "").upper() in targets and entry.get("playlist") != playlist:
+            entry["playlist"] = playlist
+            changed = True
+    if changed:
+        _write(path, entries)
+
+
 def entry_timestamp(entry: dict) -> float:
     """``entry["at"]`` as epoch seconds; 0.0 when missing or garbage ("abc", NaN)."""
     try:

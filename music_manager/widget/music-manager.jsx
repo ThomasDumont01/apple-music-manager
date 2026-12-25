@@ -890,6 +890,7 @@ const IMPORT_REASONS = {
   import_error: "Erreur pendant l'import",
   no_apple_id: "Apple Music n'a pas répondu",
   recently_failed: "Déjà tenté il y a moins de 10 min",
+  playlist_add_failed: "Importé, mais pas ajouté à la playlist",
   deezer_unavailable: "Deezer ne répond pas — réessaie plus tard",
   skipped_deezer_unavailable: "Deezer ne répond pas — réessaie plus tard",
 }
@@ -1752,7 +1753,7 @@ function MusicPanel({statusBlock, homeBlock}) {
   // a bien démarré. Toutes les variantes (stack, playlist, réessai) passent
   // par ici pour que l'échappement shell et le suivi du run_id soient
   // impossibles à oublier.
-  async function launchImport(items, {playlistName = "", coverUrl = "", force = false} = {}) {
+  async function launchImport(items, {playlistName = "", coverUrl = "", force = false, retry = false} = {}) {
     // Une recherche Deezer renvoie un ISRC (l'enregistrement) ET un id de
     // piste (son édition/album précis). L'ISRC seul peut pointer vers une
     // autre compilation lors de la résolution : on conserve donc les deux.
@@ -1774,6 +1775,7 @@ function MusicPanel({statusBlock, homeBlock}) {
     if (playlistName) cmd += ` --playlist-name=${escapeShellArg(playlistName)}`
     if (coverUrl) cmd += ` --playlist-cover-url ${escapeShellArg(coverUrl)}`
     if (force) cmd += " --force"
+    if (retry) cmd += " --retry"
 
     let reply = {}
     try {
@@ -1819,7 +1821,8 @@ function MusicPanel({statusBlock, homeBlock}) {
     if (retryingImport) return
     setRetryingImport(true)
     try {
-      await launchImport(isrcs, {force: true})
+      // `--retry` : chaque titre retourne dans la playlist de son échec.
+      await launchImport(isrcs, {force: true, retry: true})
     } finally {
       setRetryingImport(false)
     }

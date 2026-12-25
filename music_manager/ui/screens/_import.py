@@ -32,6 +32,7 @@ from music_manager.ui.text import (
     IMPORT_CANCELLED,
     IMPORT_CSV_EMPTY,
     IMPORT_FAILED,
+    PLAYLIST_ADDING,
     PROMPT_IMPORT_CANCEL,
     SUMMARY_EXISTING,
     SUMMARY_NO_ACTION,
@@ -91,7 +92,7 @@ class ImportMixin(_MixinBase):
 
             pl_added = 0
             if playlist_ids:
-                pl_added = add_to_playlist(csv_name, playlist_ids)
+                pl_added = add_to_playlist(csv_name, playlist_ids) or 0
             pl_already = len(playlist_ids) - pl_added
 
             self.app.call_from_thread(self._on_playlist_synced, csv_name, pl_added, pl_already)
@@ -279,7 +280,47 @@ class ImportMixin(_MixinBase):
     # ── Finish ──────────────────────────────────────────────────────────────
 
     def _finish_import(self) -> None:
-        """Show final summary + handle playlist + clean CSV."""
+        """Show final summary + handle playlist + clean CSV.
+
+        Adding review-accepted tracks to the playlist can take minutes on a
+        slow Music: it runs in a worker, never on the event loop.
+        """
+        csv_name = os.path.splitext(os.path.basename(self._import_csv))[0]
+        review_ids = [
+            pending.track.apple_id
+            for pending, _, _ in self._accepted
+            if pending.track and pending.track.apple_id
+        ]
+        if self._is_playlist_csv() and review_ids:
+            self._view = "playlist_adding"
+            self._set_help(HELP_WORKING)
+            self._set_body(lambda: status("busy", PLAYLIST_ADDING.format(name=csv_name)))
+            self._add_review_to_playlist(csv_name, review_ids)
+            return
+        self._show_import_summary(0)
+
+    @work(thread=True)
+    def _add_review_to_playlist(self, csv_name: str, review_ids: list[str]) -> None:
+        """Worker: add review-accepted tracks to the playlist, then show the summary."""
+        from music_manager.services.apple import add_to_playlist  # noqa: PLC0415
+
+        try:
+            added = add_to_playlist(csv_name, review_ids) or 0
+        except Exception as exc:  # noqa: BLE001
+            from music_manager.core.logger import log_worker_error  # noqa: PLC0415
+
+            log_worker_error(exc)
+            added = 0
+        self.app.call_from_thread(self._show_import_summary, added)
+
+    def _is_playlist_csv(self) -> bool:
+        """True when the CSV being imported sits in the playlists folder."""
+        return os.path.dirname(os.path.abspath(self._import_csv)) == (
+            os.path.abspath(self._playlists_dir)
+        )
+
+    def _show_import_summary(self, review_added: int) -> None:
+        """Final summary (``review_added``: tracks the review put in the playlist)."""
         self._view = "summary"
         result = self._import_result
 
@@ -289,24 +330,9 @@ class ImportMixin(_MixinBase):
         pending_left = self._review_skipped
         deleted = self._review_deleted
         ignored = self._review_ignored
-
-        # Playlist: batch add tracks imported during review
         csv_name = os.path.splitext(os.path.basename(self._import_csv))[0]
-        is_playlist = os.path.dirname(os.path.abspath(self._import_csv)) == (
-            os.path.abspath(self._playlists_dir)
-        )
 
-        if is_playlist:
-            review_added = 0
-            review_ids = []
-            for pending, _, _ in self._accepted:
-                if pending.track and pending.track.apple_id:
-                    review_ids.append(pending.track.apple_id)
-            if review_ids:
-                from music_manager.services.apple import add_to_playlist  # noqa: PLC0415
-
-                review_added = add_to_playlist(csv_name, review_ids)
-
+        if self._is_playlist_csv():
             pl_added = (result.playlist_added if result else 0) + review_added
             pl_already = result.playlist_already if result else 0
 

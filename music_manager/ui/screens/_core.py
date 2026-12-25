@@ -1120,7 +1120,7 @@ class MenuScreenCore(_Base):
             else:
                 self._view = "modify_metadata"
                 self._refresh_modify_metadata()
-        elif self._view == "modify_working":
+        elif self._view in ("modify_working", "playlist_adding"):
             return  # can't cancel during operation
         elif self._view == "modify_done":
             self._modify_cursor = 0

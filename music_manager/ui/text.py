@@ -92,6 +92,7 @@ PLAYLIST_RESULT = "Playlist « {name} »"
 PLAYLIST_ADDED: Plural = ("{count} ajoutée", "{count} ajoutées")
 PLAYLIST_ALREADY: Plural = ("{count} déjà présente", "{count} déjà présentes")
 PLAYLIST_UP_TO_DATE = "à jour"
+PLAYLIST_ADDING = "Ajout à la playlist « {name} »…"
 
 RATE_LIMIT_WAIT = "Limite YouTube atteinte — nouvel essai dans {wait}"
 RATE_LIMIT_REASON = "{reason} — nouvel essai dans {wait}"

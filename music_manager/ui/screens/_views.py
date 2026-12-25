@@ -17,6 +17,7 @@ class View(Enum):
     IMPORTING = "importing"
     IMPORT_DONE_PENDING = "import_done_pending"
     QUEUE_NEXT = "queue_next"
+    PLAYLIST_ADDING = "playlist_adding"
 
     # Review flow (shared by import + identify)
     REVIEWING = "reviewing"

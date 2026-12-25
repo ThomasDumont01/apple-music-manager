@@ -707,14 +707,16 @@ def get_playlist_tracks(playlist_name: str) -> list[str]:
     return _read_track_ids(f'user playlist "{_esc(sanitize_playlist_name(playlist_name))}"') or []
 
 
-def add_to_playlist(playlist_name: str, apple_ids: list[str] | str) -> int:
+def add_to_playlist(playlist_name: str, apple_ids: list[str] | str) -> int | None:
     """Append missing tracks to a playlist, in order. Never removes anything.
 
     1. Locate the playlist (create it if missing)
     2. Collect the IDs already in it
     3. Append the requested tracks that aren't there yet, in the given order
 
-    Returns the count of NEW tracks (not previously in the playlist).
+    Returns the count of NEW tracks (not previously in the playlist), or
+    None when Music failed or timed out (logged) — never confused with
+    "everything was already there".
 
     Deliberately append-only: the previous implementation cleared the playlist
     and rebuilt it to enforce list order, which meant an AppleScript failure
@@ -848,9 +850,12 @@ def rebuild_playlist_by_id(
         "    return count of tracks of p\n"
         "end tell"
     )
-    timeout = _scaled_timeout(len(wanted), _ADD_SECONDS_PER_TRACK)
-    ok, output, _ = run_applescript_result(_with_timeout(script, timeout), timeout=timeout)
+    budget = _scaled_timeout(len(wanted), _ADD_SECONDS_PER_TRACK)
+    ok, output, error = run_applescript_result(
+        _with_timeout(script, _APPLESCRIPT_TIMEOUT), timeout=budget + _PROCESS_MARGIN
+    )
     if not ok:
+        log_event("apple_playlist_rebuild_failed", count=len(wanted), error=error[:200])
         return None
     try:
         return int(output.strip())
@@ -1244,8 +1249,12 @@ def _count_matches(count_text: str, expected: int) -> bool:
     return True
 
 
-def _append_missing(playlist_ref: str, apple_ids: list[str], create_name: str) -> int:
-    """Append tracks not already in a playlist (created as ``create_name`` if missing)."""
+def _append_missing(playlist_ref: str, apple_ids: list[str], create_name: str) -> int | None:
+    """Append tracks not already in a playlist (created as ``create_name`` if missing).
+
+    Each Apple event gets the base timeout (a hung Music fails fast); only the
+    process budget grows with the number of tracks. None on failure.
+    """
     valid_ids = _valid_ids(apple_ids, "add_to_playlist")
     if not valid_ids:
         return 0
@@ -1278,14 +1287,22 @@ def _append_missing(playlist_ref: str, apple_ids: list[str], create_name: str) -
         "    return addedCount\n"
         "end tell"
     )
-    timeout = _scaled_timeout(len(valid_ids), _ADD_SECONDS_PER_TRACK)
-    ok, result, _ = run_applescript_result(
-        _with_timeout(script, timeout), timeout=timeout + _PROCESS_MARGIN
+    budget = _scaled_timeout(len(valid_ids), _ADD_SECONDS_PER_TRACK)
+    ok, result, error = run_applescript_result(
+        _with_timeout(script, _APPLESCRIPT_TIMEOUT), timeout=budget + _PROCESS_MARGIN
     )
     try:
-        return int(result) if ok and result else 0
+        added = int(result.strip()) if ok else None
     except ValueError:
-        return 0
+        added = None
+    if added is None:
+        log_event(
+            "apple_playlist_add_failed",
+            count=len(valid_ids),
+            output=result[:40],
+            error=error[:200],
+        )
+    return added
 
 
 def _scan_with_favorites(

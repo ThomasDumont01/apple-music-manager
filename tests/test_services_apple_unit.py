@@ -368,8 +368,42 @@ def test_add_to_playlist_timeout_scales_with_size() -> None:
     with patch(_PATCH_RESULT, return_value=(True, "20", "")) as mock_run:
         assert add_to_playlist("Noël", ids) == 20
     process_timeout = mock_run.call_args.kwargs["timeout"]
-    assert process_timeout >= 30 + 20 * 3
-    assert "with timeout of 90 seconds" in mock_run.call_args[0][0]
+    assert process_timeout >= 30 + 20 * 3 + 10  # budget + process margin
+    # Each Apple event keeps the base timeout: a hung Music fails fast.
+    assert "with timeout of 30 seconds" in mock_run.call_args[0][0]
+
+
+def test_add_to_playlist_failure_returns_none_and_logs() -> None:
+    """Regression: a timeout looked like "all already present" (0) and left no trace."""
+    with (
+        patch(_PATCH_RESULT, return_value=(False, "", "osascript timeout")),
+        patch("music_manager.services.apple.log_event") as mock_log,
+    ):
+        assert add_to_playlist("Noël", [_ID1]) is None
+    mock_log.assert_called_once()
+    assert mock_log.call_args[0][0] == "apple_playlist_add_failed"
+    assert mock_log.call_args.kwargs["error"] == "osascript timeout"
+
+
+def test_add_to_playlist_garbage_output_is_failure() -> None:
+    with patch(_PATCH_RESULT, return_value=(True, "oops", "")):
+        assert add_to_playlist("Noël", [_ID1]) is None
+
+
+def test_add_to_playlist_zero_added_is_not_failure() -> None:
+    """All tracks already there → 0 (success), not None."""
+    with (
+        patch(_PATCH_RESULT, return_value=(True, "0\n", "")),
+        patch("music_manager.services.apple.log_event") as mock_log,
+    ):
+        assert add_to_playlist("Noël", [_ID1]) == 0
+    mock_log.assert_not_called()
+
+
+def test_add_to_playlist_no_valid_ids_skips_applescript() -> None:
+    with patch(_PATCH_RESULT) as mock_run:
+        assert add_to_playlist("Noël", ["bad", ""]) == 0
+    mock_run.assert_not_called()
 
 
 @patch(_PATCH_RESULT, return_value=(True, "1", ""))
@@ -947,7 +981,19 @@ def test_rebuild_playlist_by_id_timeout_scales() -> None:
     with patch(_PATCH_RESULT, return_value=_ok("200")) as mock_run:
         rebuild_playlist_by_id(_PL_ID, ids, set())
     # Regression: 0.5 s per track timed out on 20 adds (~2 s each, cold Music).
-    assert mock_run.call_args.kwargs["timeout"] >= 30 + 200 * 3
+    assert mock_run.call_args.kwargs["timeout"] >= 30 + 200 * 3 + 10  # + process margin
+    assert "with timeout of 30 seconds" in mock_run.call_args[0][0]
+
+
+def test_rebuild_playlist_by_id_failure_is_logged() -> None:
+    from music_manager.services.apple import rebuild_playlist_by_id  # noqa: PLC0415
+
+    with (
+        patch(_PATCH_RESULT, return_value=(False, "", "osascript timeout")),
+        patch("music_manager.services.apple.log_event") as mock_log,
+    ):
+        assert rebuild_playlist_by_id(_PL_ID, [_T1], set()) is None
+    assert mock_log.call_args[0][0] == "apple_playlist_rebuild_failed"
 
 
 def test_rebuild_playlist_by_id_failures() -> None:

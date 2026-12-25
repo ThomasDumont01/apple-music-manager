@@ -24,6 +24,7 @@ import os
 import re
 import subprocess  # noqa: F401 — tests patch import_cmd.subprocess.Popen
 import sys
+import time
 import uuid
 
 from music_manager.cli._worker import (
@@ -48,6 +49,7 @@ from music_manager.cli.failures import (
     load_failures,
     recent_permanent_failures,
     record_failures,
+    retag_failures,
 )
 from music_manager.cli.lock import clear_stale_lock, is_locked
 from music_manager.core.checks import check_yt_dlp_fresh, yt_dlp_update_hint
@@ -66,6 +68,7 @@ from music_manager.services.tracks import Tracks
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
+PLAYLIST_ADD_FAILED = "playlist_add_failed"
 _ISRC_RE = re.compile(r"^[A-Z0-9]{12}$")
 _DEEZER_ID_RE = re.compile(r"^[1-9][0-9]{0,18}$")
 
@@ -121,6 +124,12 @@ def main(args: list[str]) -> int:
         action="store_true",
         help="retry ISRCs that failed recently instead of skipping them",
     )
+    parser.add_argument(
+        "--retry",
+        action="store_true",
+        help="retry of earlier failures: each track without --playlist-name "
+        "goes back to the playlist recorded with its failure",
+    )
     parser.add_argument(LOCK_FD_FLAG, default="", help=argparse.SUPPRESS)
     parsed = parser.parse_args(args)
 
@@ -160,8 +169,13 @@ def main(args: list[str]) -> int:
 
     if parsed.detach:
         cmd = _detached_command(
-            parsed.isrcs, playlist_name, playlist_cover_url, run_id, parsed.force,
+            parsed.isrcs,
+            playlist_name,
+            playlist_cover_url,
+            run_id,
+            parsed.force,
             parsed.deezer_ids,
+            retry=parsed.retry,
         )
         refusal = start_detached(paths, KIND, run_id, cmd, len(isrcs))
         if refusal:
@@ -191,6 +205,7 @@ def main(args: list[str]) -> int:
             playlist_cover_url,
             run_id,
             force=parsed.force,
+            retry=parsed.retry,
             deezer_ids=deezer_ids,
             live_status=live_status,
         )
@@ -211,6 +226,7 @@ def _run_import(
     run_id: str,
     *,
     force: bool,
+    retry: bool,
     deezer_ids: list[int],
     live_status: dict,
 ) -> int:
@@ -272,8 +288,10 @@ def _run_import(
 
     skip_index = {} if force else recent_permanent_failures(paths.widget_failures_path)
     # A retry from the widget carries no playlist: each track goes back to the
-    # playlist it was meant for when it first failed.
-    recorded_playlists = _recorded_playlists(paths.widget_failures_path, isrcs)
+    # playlist it was meant for when it first failed. Only on an explicit
+    # retry — a plain import without playlist never touches a playlist.
+    recorded_playlists = _recorded_playlists(paths.widget_failures_path, isrcs) if retry else {}
+    unplaced: list[dict] = []
     items = [
         BatchItem(
             isrc=isrc,
@@ -303,11 +321,16 @@ def _run_import(
         # Batch-add successful tracks into their playlist (one AppleScript
         # call per playlist, idempotent). On cancel, partial progress is kept.
         groups = _playlist_groups(status["completed"], playlist_name, recorded_playlists)
-        for target, success_ids in groups.items():
+        for target, entries in groups.items():
             try:
-                status["playlist_added"] += add_to_playlist(target, success_ids)
+                added = add_to_playlist(target, [entry["apple_id"] for entry in entries])
             except Exception as exc:  # noqa: BLE001
                 log_event("widget_playlist_add_failed", playlist=target, reason=str(exc)[:200])
+                added = None
+            if added is None:
+                unplaced.extend(_unplaced_failure(entry, target) for entry in entries)
+            else:
+                status["playlist_added"] += added
         if playlist_name and playlist_name in groups and playlist_cover_url:
             _try_set_playlist_cover(playlist_name, playlist_cover_url, paths.tmp_dir)
     finally:
@@ -320,8 +343,21 @@ def _run_import(
         if target:
             failure["playlist"] = target
     record_failures(paths.widget_failures_path, result.new_failures)
-    if result.imported_isrcs:
-        clear_failures(paths.widget_failures_path, result.imported_isrcs)
+    # Imported but not in their playlist: their failure (and its playlist)
+    # stays, so "Réessayer" can still put them where they belong.
+    status["failed"].extend({k: v for k, v in item.items() if k != "at"} for item in unplaced)
+    unplaced_isrcs = {item["isrc"] for item in unplaced}
+    record_failures(paths.widget_failures_path, unplaced)
+    placed = [isrc for isrc in result.imported_isrcs if isrc.upper() not in unplaced_isrcs]
+    if placed:
+        clear_failures(paths.widget_failures_path, placed)
+    if playlist_name:
+        # Skipped as "recently failed": their next retry belongs here now.
+        retag_failures(
+            paths.widget_failures_path,
+            [entry["isrc"] for entry in status["skipped"] if entry.get("isrc")],
+            playlist_name,
+        )
 
     status["status"] = "cancelled" if result.cancelled else "done"
     status["finished_at"] = _now_iso()
@@ -359,22 +395,34 @@ def _recorded_playlists(failures_path: str, isrcs: list[str]) -> dict[str, str]:
 
 def _playlist_groups(
     completed: list[dict], playlist_name: str, recorded_playlists: dict[str, str]
-) -> dict[str, list[str]]:
-    """Playlist → apple_ids to add, in import order.
+) -> dict[str, list[dict]]:
+    """Playlist → completed entries (with apple_id) to add, in import order.
 
     An explicit ``playlist_name`` wins; otherwise a track goes back to the
     playlist recorded with its earlier failure. Tracks with neither are left out.
     """
-    groups: dict[str, list[str]] = {}
+    groups: dict[str, list[dict]] = {}
     for entry in completed:
-        apple_id = entry.get("apple_id")
-        if not apple_id:
+        if not entry.get("apple_id"):
             continue
         isrc = str(entry.get("isrc") or "").upper()
         target = playlist_name or recorded_playlists.get(isrc, "")
         if target:
-            groups.setdefault(target, []).append(apple_id)
+            groups.setdefault(target, []).append(entry)
     return groups
+
+
+def _unplaced_failure(entry: dict, playlist: str) -> dict:
+    """Failure record for a track imported but not added to ``playlist``."""
+    return {
+        "isrc": str(entry.get("isrc") or "").upper(),
+        "reason": PLAYLIST_ADD_FAILED,
+        "detail": PLAYLIST_ADD_FAILED,
+        "title": str(entry.get("title") or ""),
+        "artist": "",
+        "playlist": playlist,
+        "at": time.time(),
+    }
 
 
 def _apple_id_alive(apple_id: str) -> bool:
@@ -496,6 +544,8 @@ def _detached_command(
     run_id: str,
     force: bool,
     deezer_ids: str,
+    *,
+    retry: bool,
 ) -> list[str]:
     """Worker command line. ``--opt=value`` so a value starting with "-" is never
     taken for an option; the positional list goes after ``--`` for the same reason."""
@@ -510,6 +560,8 @@ def _detached_command(
         cmd.extend(["--deezer-ids", deezer_ids])
     if force:
         cmd.append("--force")
+    if retry:
+        cmd.append("--retry")
     return cmd + ["--", raw_isrcs]
 
 

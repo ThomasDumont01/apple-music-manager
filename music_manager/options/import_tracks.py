@@ -161,7 +161,7 @@ def process_csv(
 
     # ── Playlist: batch add all tracks in one AppleScript call ──
     if playlist_name and playlist_ids:
-        result.playlist_added = add_to_playlist(playlist_name, playlist_ids)
+        result.playlist_added = add_to_playlist(playlist_name, playlist_ids) or 0
         result.playlist_already = len(playlist_ids) - result.playlist_added
 
     # ── Save stores (batched, not per-track — crash safety) ────────
