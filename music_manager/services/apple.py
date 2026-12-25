@@ -56,6 +56,9 @@ _MEDIA_KIND_SONG = 2
 _APPLESCRIPT_TIMEOUT = 30  # seconds, base timeout
 _SECONDS_PER_TRACK = 0.5  # extra timeout per track for per-track loops
 _ARTWORK_SECONDS_PER_TRACK = 1.0  # artwork writes are slower (image data per track)
+# Adding to a playlist looks each track up in the whole library: ~2 s per
+# track on a cold Music (20 adds overran a 41 s timeout).
+_ADD_SECONDS_PER_TRACK = 3.0
 _PROCESS_MARGIN = 10  # seconds osascript gets beyond the AppleScript timeout
 # Importing copies the file into the media folder: a big file on a slow or
 # network disk takes well over 30 s. Cutting it short left Music importing in
@@ -822,7 +825,11 @@ def rebuild_playlist_by_id(
         '        error "not a plain user playlist"\n'
         "    end if\n"
         f"    set wantedIds to {_as_list(wanted)}\n"
-        "    set existingIds to persistent ID of every track of p\n"
+        # An empty playlist raises -1728 here instead of returning {}.
+        "    set existingIds to {}\n"
+        "    try\n"
+        "        set existingIds to persistent ID of every track of p\n"
+        "    end try\n"
         "    repeat with targetId in wantedIds\n"
         "        if existingIds does not contain (targetId as string) then\n"
         "            try\n"
@@ -841,9 +848,8 @@ def rebuild_playlist_by_id(
         "    return count of tracks of p\n"
         "end tell"
     )
-    ok, output, _ = run_applescript_result(
-        script, timeout=_scaled_timeout(len(wanted), _SECONDS_PER_TRACK)
-    )
+    timeout = _scaled_timeout(len(wanted), _ADD_SECONDS_PER_TRACK)
+    ok, output, _ = run_applescript_result(_with_timeout(script, timeout), timeout=timeout)
     if not ok:
         return None
     try:
@@ -1272,9 +1278,12 @@ def _append_missing(playlist_ref: str, apple_ids: list[str], create_name: str) -
         "    return addedCount\n"
         "end tell"
     )
-    result = run_applescript(script)
+    timeout = _scaled_timeout(len(valid_ids), _ADD_SECONDS_PER_TRACK)
+    ok, result, _ = run_applescript_result(
+        _with_timeout(script, timeout), timeout=timeout + _PROCESS_MARGIN
+    )
     try:
-        return int(result) if result else 0
+        return int(result) if ok and result else 0
     except ValueError:
         return 0
 

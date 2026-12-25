@@ -45,6 +45,7 @@ from music_manager.cli._worker import (
 )
 from music_manager.cli.failures import (
     clear_failures,
+    load_failures,
     recent_permanent_failures,
     record_failures,
 )
@@ -270,6 +271,9 @@ def _run_import(
     _register_callbacks(paths, status)
 
     skip_index = {} if force else recent_permanent_failures(paths.widget_failures_path)
+    # A retry from the widget carries no playlist: each track goes back to the
+    # playlist it was meant for when it first failed.
+    recorded_playlists = _recorded_playlists(paths.widget_failures_path, isrcs)
     items = [
         BatchItem(
             isrc=isrc,
@@ -296,28 +300,25 @@ def _run_import(
             on_imported=lambda _item, _track: None,
         )
 
-        # Batch-add successful tracks into the requested playlist (single
-        # AppleScript call, idempotent). On cancel, partial progress is kept.
-        if playlist_name:
-            success_ids = [
-                entry["apple_id"] for entry in status["completed"] if entry.get("apple_id")
-            ]
-            if success_ids:
-                try:
-                    status["playlist_added"] = add_to_playlist(playlist_name, success_ids)
-                except Exception as exc:  # noqa: BLE001
-                    log_event(
-                        "widget_playlist_add_failed",
-                        playlist=playlist_name,
-                        reason=str(exc)[:200],
-                    )
-                if playlist_cover_url:
-                    _try_set_playlist_cover(playlist_name, playlist_cover_url, paths.tmp_dir)
+        # Batch-add successful tracks into their playlist (one AppleScript
+        # call per playlist, idempotent). On cancel, partial progress is kept.
+        groups = _playlist_groups(status["completed"], playlist_name, recorded_playlists)
+        for target, success_ids in groups.items():
+            try:
+                status["playlist_added"] += add_to_playlist(target, success_ids)
+            except Exception as exc:  # noqa: BLE001
+                log_event("widget_playlist_add_failed", playlist=target, reason=str(exc)[:200])
+        if playlist_name and playlist_name in groups and playlist_cover_url:
+            _try_set_playlist_cover(playlist_name, playlist_cover_url, paths.tmp_dir)
     finally:
         _unregister_callbacks()
         # After the playlist cover: it is downloaded into tmp_dir too.
         cleanup_covers(paths.tmp_dir)
 
+    for failure in result.new_failures:
+        target = playlist_name or recorded_playlists.get(str(failure.get("isrc") or ""), "")
+        if target:
+            failure["playlist"] = target
     record_failures(paths.widget_failures_path, result.new_failures)
     if result.imported_isrcs:
         clear_failures(paths.widget_failures_path, result.imported_isrcs)
@@ -342,6 +343,38 @@ def _run_import(
 
 
 # ── Private Functions ────────────────────────────────────────────────────────
+
+
+def _recorded_playlists(failures_path: str, isrcs: list[str]) -> dict[str, str]:
+    """ISRC → playlist recorded when that ISRC last failed (only for ``isrcs``)."""
+    wanted = set(isrcs)
+    recorded: dict[str, str] = {}
+    for entry in load_failures(failures_path):
+        isrc = str(entry.get("isrc") or "").upper()
+        playlist = entry.get("playlist")
+        if isrc in wanted and isinstance(playlist, str) and playlist.strip():
+            recorded[isrc] = playlist.strip()
+    return recorded
+
+
+def _playlist_groups(
+    completed: list[dict], playlist_name: str, recorded_playlists: dict[str, str]
+) -> dict[str, list[str]]:
+    """Playlist → apple_ids to add, in import order.
+
+    An explicit ``playlist_name`` wins; otherwise a track goes back to the
+    playlist recorded with its earlier failure. Tracks with neither are left out.
+    """
+    groups: dict[str, list[str]] = {}
+    for entry in completed:
+        apple_id = entry.get("apple_id")
+        if not apple_id:
+            continue
+        isrc = str(entry.get("isrc") or "").upper()
+        target = playlist_name or recorded_playlists.get(isrc, "")
+        if target:
+            groups.setdefault(target, []).append(apple_id)
+    return groups
 
 
 def _apple_id_alive(apple_id: str) -> bool:

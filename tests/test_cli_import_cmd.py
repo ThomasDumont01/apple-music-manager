@@ -1233,3 +1233,126 @@ def test_report_blocked_replaces_own_starting_status(env: Paths) -> None:
     status_path.write_text(json.dumps({"status": "running", "run_id": "other"}))
     _worker.report_blocked(env, "widget_busy", "mine", {})
     assert json.loads(status_path.read_text())["run_id"] == "other"
+
+
+# ── Retry keeps the playlist (regression) ──────────────────────────────────
+
+
+def _flaky_import_factory(failing: set[str]):
+    """import_resolved_track stand-in: fails for ``failing`` ISRCs (YouTube 403)."""
+
+    def fake_import(track: Track, *_args, **_kwargs):
+        if track.isrc in failing:
+            return PendingTrack(
+                reason="youtube_failed",
+                detail="youtube_blocked",
+                isrc=track.isrc,
+                title=track.title,
+                artist=track.artist,
+            )
+        track.apple_id = "AP_" + track.isrc
+        return None
+
+    return fake_import
+
+
+def _run_import(args: list[str], failing: set[str], add_return: int = 1):
+    """Run import_cmd.main with resolver/importer/playlist mocked; return add mock."""
+    with (
+        patch(
+            "music_manager.cli.import_cmd.resolve_by_isrc",
+            side_effect=lambda isrc, _albums: _track(isrc),
+        ),
+        patch(
+            "music_manager.pipeline.importer.import_resolved_track",
+            side_effect=_flaky_import_factory(failing),
+        ),
+        patch("music_manager.cli.import_cmd.init_logger"),
+        patch("music_manager.cli.import_cmd.configure_resolver"),
+        patch("music_manager.cli.import_cmd.add_to_playlist", return_value=add_return) as mock_add,
+    ):
+        code = import_cmd.main(args)
+    assert code == import_cmd.EXIT_OK
+    return mock_add
+
+
+def test_failure_records_its_playlist(env: Paths) -> None:
+    """A failed track remembers which playlist it was meant for."""
+    _run_import(["FRABC1234567,USUM71916175", "--playlist-name", "noël"], {"USUM71916175"})
+
+    entries = {entry["isrc"]: entry for entry in load_failures(env.widget_failures_path)}
+    assert entries["USUM71916175"]["playlist"] == "noël"
+
+
+def test_failure_without_playlist_records_none(env: Paths) -> None:
+    """No --playlist-name → no playlist on the failure (nothing to re-add)."""
+    _run_import(["USUM71916175"], {"USUM71916175"})
+
+    entries = load_failures(env.widget_failures_path)
+    assert not entries[0].get("playlist")
+
+
+def test_retry_without_playlist_adds_to_original_playlist(env: Paths) -> None:
+    """Regression: widget retry sends no playlist → retried tracks still land in it."""
+    _run_import(["FRABC1234567,USUM71916175", "--playlist-name", "noël"], {"USUM71916175"})
+
+    mock_add = _run_import(["USUM71916175", "--force"], set())
+
+    mock_add.assert_called_once_with("noël", ["AP_USUM71916175"])
+    assert load_failures(env.widget_failures_path) == []
+
+
+def test_retry_groups_tracks_by_original_playlist(env: Paths) -> None:
+    """Failures from two playlists, retried together → one add per playlist."""
+    _run_import(["FRABC1234567", "--playlist-name", "noël"], {"FRABC1234567"})
+    _run_import(["USUM71916175", "--playlist-name", "Chill"], {"USUM71916175"})
+    _run_import(["GBAAA0000001"], {"GBAAA0000001"})
+
+    mock_add = _run_import(["FRABC1234567,USUM71916175,GBAAA0000001", "--force"], set())
+
+    calls = sorted(call.args for call in mock_add.call_args_list)
+    assert calls == [("Chill", ["AP_USUM71916175"]), ("noël", ["AP_FRABC1234567"])]
+
+
+def test_retry_with_same_playlist_adds_once(env: Paths) -> None:
+    """Explicit --playlist-name equal to the recorded one → single add, no duplicate."""
+    _run_import(["USUM71916175", "--playlist-name", "noël"], {"USUM71916175"})
+
+    mock_add = _run_import(["USUM71916175", "--playlist-name", "noël", "--force"], set())
+
+    mock_add.assert_called_once_with("noël", ["AP_USUM71916175"])
+
+
+def test_retry_still_failing_keeps_playlist(env: Paths) -> None:
+    """A retry that fails again (no playlist given) must not forget the playlist."""
+    _run_import(["USUM71916175", "--playlist-name", "noël"], {"USUM71916175"})
+
+    mock_add = _run_import(["USUM71916175", "--force"], {"USUM71916175"})
+
+    mock_add.assert_not_called()
+    entries = load_failures(env.widget_failures_path)
+    assert entries[0]["playlist"] == "noël"
+
+
+def test_retry_playlist_add_error_does_not_crash(env: Paths) -> None:
+    """add_to_playlist raising on the recorded playlist → run still finishes 'done'."""
+    _run_import(["USUM71916175", "--playlist-name", "noël"], {"USUM71916175"})
+
+    with (
+        patch(
+            "music_manager.cli.import_cmd.resolve_by_isrc",
+            side_effect=lambda isrc, _albums: _track(isrc),
+        ),
+        patch(
+            "music_manager.pipeline.importer.import_resolved_track",
+            side_effect=_flaky_import_factory(set()),
+        ),
+        patch("music_manager.cli.import_cmd.init_logger"),
+        patch("music_manager.cli.import_cmd.configure_resolver"),
+        patch("music_manager.cli.import_cmd.add_to_playlist", side_effect=RuntimeError("boom")),
+    ):
+        code = import_cmd.main(["USUM71916175", "--force"])
+
+    assert code == import_cmd.EXIT_OK
+    status = json.loads(Path(env.widget_status_path).read_text())
+    assert status["status"] == "done"

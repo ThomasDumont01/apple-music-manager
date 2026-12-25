@@ -348,7 +348,7 @@ def test_set_artwork_batch_failure_and_timeout() -> None:
 # ── add_to_playlist ─────────────────────────────────────────────────────────
 
 
-@patch(_PATCH)
+@patch(_PATCH_RESULT, return_value=(True, "1", ""))
 def test_add_to_playlist_script(mock_script) -> None:
     add_to_playlist("My Playlist", _ID1)
 
@@ -359,7 +359,20 @@ def test_add_to_playlist_script(mock_script) -> None:
     assert "duplicate t to p" in script
 
 
-@patch(_PATCH)
+def test_add_to_playlist_timeout_scales_with_size() -> None:
+    """Regression: fixed 30 s timeout → a 20-track playlist add timed out.
+
+    Each add looks the track up in the whole library (~2 s on a cold Music).
+    """
+    ids = [f"{index:016X}" for index in range(20)]
+    with patch(_PATCH_RESULT, return_value=(True, "20", "")) as mock_run:
+        assert add_to_playlist("Noël", ids) == 20
+    process_timeout = mock_run.call_args.kwargs["timeout"]
+    assert process_timeout >= 30 + 20 * 3
+    assert "with timeout of 90 seconds" in mock_run.call_args[0][0]
+
+
+@patch(_PATCH_RESULT, return_value=(True, "1", ""))
 def test_add_to_playlist_escapes_name(mock_script) -> None:
     add_to_playlist('Rock "Classics"', _ID1)
 
@@ -367,7 +380,7 @@ def test_add_to_playlist_escapes_name(mock_script) -> None:
     assert 'Rock \\"Classics\\"' in script
 
 
-@patch(_PATCH)
+@patch(_PATCH_RESULT, return_value=(True, "1", ""))
 def test_add_to_playlist_sanitizes_control_chars(mock_script) -> None:
     """Security: a newline in a name must not reach `make new user playlist`."""
     add_to_playlist("Evil\nPLAYLIST:x\x1e\x1f\x00", _ID1)
@@ -909,13 +922,32 @@ def test_rebuild_playlist_by_id_adds_before_removing() -> None:
     assert mock_run.call_args.kwargs["timeout"] >= 30 + 0.5 * 2
 
 
+def test_rebuild_playlist_by_id_survives_empty_playlist() -> None:
+    """Regression: a freshly created (empty) playlist raised -1728 → nothing added.
+
+    Music answers "can't get persistent ID of every track" on an empty
+    playlist instead of an empty list: the read must default to {}.
+    """
+    from music_manager.services.apple import rebuild_playlist_by_id  # noqa: PLC0415
+
+    with patch(_PATCH_RESULT, return_value=_ok("2")) as mock_run:
+        assert rebuild_playlist_by_id(_PL_ID, [_T1, _T2], set()) == 2
+    script = mock_run.call_args[0][0]
+    default = script.index("set existingIds to {}")
+    guarded = script.index("try", default)
+    read = script.index("set existingIds to persistent ID of every track of p")
+    assert default < guarded < read
+    assert script.index("end try", read) < script.index("repeat with targetId")
+
+
 def test_rebuild_playlist_by_id_timeout_scales() -> None:
     from music_manager.services.apple import rebuild_playlist_by_id  # noqa: PLC0415
 
     ids = [f"{index:016X}" for index in range(200)]
     with patch(_PATCH_RESULT, return_value=_ok("200")) as mock_run:
         rebuild_playlist_by_id(_PL_ID, ids, set())
-    assert mock_run.call_args.kwargs["timeout"] >= 100
+    # Regression: 0.5 s per track timed out on 20 adds (~2 s each, cold Music).
+    assert mock_run.call_args.kwargs["timeout"] >= 30 + 200 * 3
 
 
 def test_rebuild_playlist_by_id_failures() -> None:
