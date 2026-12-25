@@ -17,6 +17,7 @@ Recently Played…) are hidden.
 import os
 import re
 from collections.abc import Iterable
+from typing import Any
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
@@ -59,22 +60,10 @@ def list_playlists_with_covers(
     Errors loading the iTunesLibrary framework return an empty list rather
     than raising — the widget can still render the landing screen.
     """
-    try:
-        import objc  # noqa: PLC0415
-    except ImportError:
-        return []
+    from music_manager.services.apple import open_itunes_library  # noqa: PLC0415
 
-    try:
-        objc.loadBundle(  # type: ignore[attr-defined]
-            "iTunesLibrary",
-            {},
-            bundle_path="/System/Library/Frameworks/iTunesLibrary.framework",
-        )
-        ITLibrary = objc.lookUpClass("ITLibrary")  # type: ignore[attr-defined]
-        library = ITLibrary.alloc().initWithAPIVersion_error_("1.1", None)
-        if library is None:
-            return []
-    except Exception:  # noqa: BLE001
+    library: Any = open_itunes_library()
+    if library is None:
         return []
 
     os.makedirs(covers_dir, exist_ok=True)
@@ -92,15 +81,14 @@ def list_playlists_with_covers(
     # don't filter them out at the lookup stage.
     all_playlists = list(library.allPlaylists())
     id_to_name: dict[int, str] = {}
-    if exclude_folder:
-        for playlist in all_playlists:
-            try:
-                pid = int(playlist.persistentID())
-                pname = str(playlist.name() or "").strip()
-                if pname:
-                    id_to_name[pid] = pname
-            except Exception:  # noqa: BLE001
-                continue
+    for playlist in all_playlists:
+        try:
+            pid = int(playlist.persistentID())
+            pname = str(playlist.name() or "").strip()
+            if pname:
+                id_to_name[pid] = pname
+        except Exception:  # noqa: BLE001
+            continue
 
     result: list[dict] = []
     for playlist in all_playlists:
@@ -139,13 +127,14 @@ def list_playlists_with_covers(
                     "cover_path": cover_path,
                     "mosaic_cover_paths": mosaic_cover_paths,
                     "is_favorite": is_favorite,
+                    "parent_name": _parent_name(playlist, id_to_name),
                 }
             )
         except Exception:  # noqa: BLE001
             continue
 
-    # Tri : favoris (Apple Music heart, ou nom suggérant un "liked" / "favori")
-    # d'abord, puis alphabétique case-insensitive.
+    # Sort: favorites first (Apple Music heart, or a name suggesting
+    # "liked" / "favori"), then case-insensitive alphabetical.
     result.sort(
         key=lambda p: (
             0 if p.get("is_favorite") or _looks_like_liked(p.get("name", "")) else 1,
@@ -261,7 +250,7 @@ def _extract_playlist_artwork(playlist: object, auto_dir: str) -> str:
                 return ""
             with open(full_path, "wb") as handle:
                 handle.write(bytes(data))
-            # Nettoie les anciens caches pour ce persistentID (UUID périmé).
+            # Clean old caches for this persistentID (stale UUID).
             try:
                 for entry in os.listdir(auto_dir):
                     if entry.startswith(pid) and entry != filename:

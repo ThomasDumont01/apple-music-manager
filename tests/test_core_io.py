@@ -242,3 +242,144 @@ def test_save_json_concurrent_writers_never_raise(tmp_path: Path) -> None:
     assert errors == [], f"concurrent save_json raised: {errors[:3]}"
     # The surviving file must still be readable JSON, never a truncated blob.
     assert isinstance(load_json(path).get("writer"), int)
+
+
+# ── Crash safety (ENOSPC, fsync, corrupt quarantine) ───────────────────────
+
+
+def test_save_json_enospc_keeps_original_and_removes_tmp(tmp_path: Path) -> None:
+    """Security: a full disk mid-dump never damages the existing file."""
+    import errno  # noqa: PLC0415
+    from unittest.mock import patch  # noqa: PLC0415
+
+    import pytest  # noqa: PLC0415
+
+    from music_manager.core.io import load_json  # noqa: PLC0415
+
+    path = tmp_path / "tracks.json"
+    save_json(str(path), {"A1": {"title": "Été"}})
+    original = path.read_bytes()
+
+    def failing_dump(data, file, **_kwargs):  # noqa: ANN001, ANN202
+        file.write('{"A1": {"tit')
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with patch("music_manager.core.io.json.dump", side_effect=failing_dump):
+        with pytest.raises(OSError):
+            save_json(str(path), {"A1": {"title": "New"}, "A2": {}})
+
+    assert path.read_bytes() == original
+    assert not (tmp_path / "tracks.json.tmp").exists()
+    assert load_json(str(path)) == {"A1": {"title": "Été"}}
+
+
+def test_save_json_fsyncs_file_and_directory(tmp_path: Path) -> None:
+    from unittest.mock import patch  # noqa: PLC0415
+
+    with patch("music_manager.core.io.os.fsync") as mock_fsync:
+        save_json(str(tmp_path / "x.json"), {"k": 1})
+    assert mock_fsync.call_count >= 2  # file + directory
+
+
+def test_load_json_partial_tmp_not_recovered_and_corrupt_quarantined(tmp_path: Path) -> None:
+    """Corrupt main + partial .tmp → {} returned, corrupt file kept aside, never overwritten."""
+    from music_manager.core.io import load_json  # noqa: PLC0415
+
+    path = tmp_path / "tracks.json"
+    path.write_text('{"A1": {"title": "S', encoding="utf-8")
+    (tmp_path / "tracks.json.tmp").write_text('{"A1": {"ti', encoding="utf-8")
+
+    assert load_json(str(path)) == {}
+    quarantined = list(tmp_path.glob("tracks.json.corrupt-*"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_text(encoding="utf-8") == '{"A1": {"title": "S'
+    # Copied aside, never moved: the original stays until a save replaces it
+    assert path.read_text(encoding="utf-8") == '{"A1": {"title": "S'
+
+
+def test_load_json_valid_tmp_still_recovers(tmp_path: Path) -> None:
+    from music_manager.core.io import load_json  # noqa: PLC0415
+
+    path = tmp_path / "tracks.json"
+    path.write_text("{broken", encoding="utf-8")
+    (tmp_path / "tracks.json.tmp").write_text('{"A1": {}}', encoding="utf-8")
+
+    assert load_json(str(path)) == {"A1": {}}
+    assert json.loads(path.read_text(encoding="utf-8")) == {"A1": {}}
+    # The corrupt original is kept aside before being replaced by the backup
+    quarantined = list(tmp_path.glob("tracks.json.corrupt-*"))
+    assert [file.read_text(encoding="utf-8") for file in quarantined] == ["{broken"]
+
+
+def test_load_json_retries_once_before_quarantine(tmp_path: Path) -> None:
+    """A file caught mid-write (other process) is re-read ~100 ms later, not quarantined."""
+    from unittest.mock import patch  # noqa: PLC0415
+
+    path = tmp_path / "tracks.json"
+    path.write_text('{"A1": {"ti', encoding="utf-8")
+
+    def finish_write(_seconds: float) -> None:
+        path.write_text('{"A1": {"title": "S"}}', encoding="utf-8")
+
+    with patch("music_manager.core.io.time.sleep", side_effect=finish_write) as mock_sleep:
+        assert load_json(str(path)) == {"A1": {"title": "S"}}
+    mock_sleep.assert_called_once()
+    assert not list(tmp_path.glob("tracks.json.corrupt-*"))
+
+
+def test_load_json_os_error_raises_and_touches_nothing(tmp_path: Path) -> None:
+    """Security: unreadable (permissions, sync lock…) ≠ corrupt → no quarantine, no {}.
+
+    Returning {} here would let the next save overwrite the real data.
+    """
+    import os  # noqa: PLC0415
+
+    import pytest  # noqa: PLC0415
+
+    path = tmp_path / "tracks.json"
+    path.write_text('{"A1": {}}', encoding="utf-8")
+    os.chmod(path, 0)
+    try:
+        with pytest.raises(RuntimeError):
+            load_json(str(path))
+    finally:
+        os.chmod(path, 0o600)
+    assert path.read_text(encoding="utf-8") == '{"A1": {}}'
+    assert not list(tmp_path.glob("tracks.json.corrupt-*"))
+
+
+def test_load_json_readonly_never_quarantines(tmp_path: Path) -> None:
+    """Read-only callers (widget CLI): {} on any problem, files untouched."""
+    import os  # noqa: PLC0415
+
+    from music_manager.core.io import load_json_readonly  # noqa: PLC0415
+
+    path = tmp_path / "tracks.json"
+    path.write_text("{broken", encoding="utf-8")
+    (tmp_path / "tracks.json.tmp").write_text('{"A1": {}}', encoding="utf-8")
+    assert load_json_readonly(str(path)) == {}
+    assert path.read_text(encoding="utf-8") == "{broken"
+    assert (tmp_path / "tracks.json.tmp").exists()
+    assert not list(tmp_path.glob("tracks.json.corrupt-*"))
+
+    path.write_text('{"A1": {"title": "S"}}', encoding="utf-8")
+    assert load_json_readonly(str(path)) == {"A1": {"title": "S"}}
+    os.chmod(path, 0)
+    try:
+        assert load_json_readonly(str(path)) == {}
+    finally:
+        os.chmod(path, 0o600)
+    assert load_json_readonly(str(tmp_path / "missing.json")) == {}
+    (tmp_path / "list.json").write_text("[1, 2]", encoding="utf-8")
+    assert load_json_readonly(str(tmp_path / "list.json")) == {}
+
+
+def test_cli_isrc_index_is_read_only_on_corrupt_store(tmp_path: Path) -> None:
+    from music_manager.cli._common import load_isrc_index  # noqa: PLC0415
+
+    data = tmp_path / ".data"
+    data.mkdir()
+    (data / "tracks.json").write_text("{broken", encoding="utf-8")
+    assert load_isrc_index({"data_root": str(tmp_path)}) == {}
+    assert (data / "tracks.json").read_text(encoding="utf-8") == "{broken"
+    assert not list(data.glob("tracks.json.corrupt-*"))

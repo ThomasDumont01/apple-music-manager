@@ -6,17 +6,26 @@ groups by album, and applies user-selected corrections.
 
 import os
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from music_manager.core.io import load_json, save_json
+from music_manager.core.logger import log_event
 from music_manager.core.models import LibraryEntry
+from music_manager.pipeline.convert import convert_to_m4a, replace_with_converted
 from music_manager.services.albums import Albums
 from music_manager.services.apple import (
     Apple,
+    refresh_tracks,
     set_artwork_batch,
+    track_location,
     update_tracks_batch,
 )
-from music_manager.services.resolver import deezer_get, fetch_album_with_cover
+from music_manager.services.resolver import (
+    fetch_album_with_cover,
+    get_album_tracklist,
+    prefetch_albums,
+)
 from music_manager.services.tagger import get_cover_dimensions, write_cover
 from music_manager.services.tracks import Tracks
 
@@ -46,15 +55,6 @@ class AlbumDivergences:
     cover_url: str = ""
 
 
-@dataclass
-class FixResult:
-    """Summary of a fix-metadata run."""
-
-    corrected: int = 0
-    up_to_date: int = 0
-    skipped: int = 0
-
-
 # ── Entry point ──────────────────────────────────────────────────────────────
 
 
@@ -76,7 +76,9 @@ def find_all_divergences(
     _t_start = _time.perf_counter()
     preferences = load_json(preferences_path)
     raw_ignored = preferences.get("ignored_albums", [])
-    ignored_albums: list = raw_ignored if isinstance(raw_ignored, list) else []
+    ignored_albums: set[str] = (
+        {str(title) for title in raw_ignored} if isinstance(raw_ignored, list) else set()
+    )
     raw_refusals = preferences.get("refusals", {})
     refusals: dict = raw_refusals if isinstance(raw_refusals, dict) else {}
 
@@ -99,14 +101,16 @@ def find_all_divergences(
     albums_divs: dict[int, AlbumDivergences] = {}
 
     # Prefetch uncached albums in parallel (Deezer + iTunes API)
+    # Albums the user ignored (by their local title) cost no API call
     uncached = [
-        aid
-        for aid in album_tracks
-        if not albums_store.get(aid) or "_tracklist" not in (albums_store.get(aid) or {})
+        album_id
+        for album_id, entries in album_tracks.items()
+        if "_tracklist" not in (albums_store.get(album_id) or {})
+        and not all(entry.get("album", "") in ignored_albums for _, entry in entries)
     ]
 
     if uncached:
-        _prefetch_albums(uncached, albums_store, on_fetch)
+        prefetch_albums(uncached, albums_store, on_fetch)
 
     for album_id, entries_list in album_tracks.items():
         album_data = fetch_album_with_cover(album_id, albums_store)
@@ -117,15 +121,10 @@ def find_all_divergences(
         if album_title in ignored_albums:
             continue
 
-        # Fetch Deezer tracks for this album (cached in album_data)
-        cached_tracks = album_data.get("_tracklist")
-        if cached_tracks is None:
-            tracklist_data = deezer_get(f"/album/{album_id}/tracks?limit=100")
-            if not tracklist_data:
-                continue
-            cached_tracks = tracklist_data.get("data", [])
-            album_data["_tracklist"] = cached_tracks
-            albums_store.put(album_id, album_data)
+        # Deezer tracks for this album (all pages, cached in albums_store)
+        cached_tracks = get_album_tracklist(album_id, albums_store)
+        if not cached_tracks:
+            continue
         deezer_tracks = {item.get("id"): item for item in cached_tracks}
 
         album_group = AlbumDivergences(
@@ -304,41 +303,36 @@ def apply_corrections(
 
         from music_manager.services.resolver import download_cover_file  # noqa: PLC0415
 
-        tmp_dir = tempfile.mkdtemp()
-        tmp_path = download_cover_file(cover_url, tmp_dir, "cover_fix")
-        if not tmp_path:
-            from music_manager.core.logger import log_event  # noqa: PLC0415
-
-            log_event("fix_cover_download_failed", cover_url=cover_url)
-        try:
+        with tempfile.TemporaryDirectory(prefix="mm_fix_cover_") as tmp_dir:
+            tmp_path = download_cover_file(cover_url, tmp_dir, "cover_fix")
             if not tmp_path:
-                raise FileNotFoundError("cover download failed")
-            # Write cover to audio files via mutagen (M4A + MP3)
-            for apple_id in cover_entries:
-                entry = tracks_store.get_by_apple_id(apple_id)
-                file_path = entry.get("file_path", "") if entry else ""
-                if not file_path and apple_store:
-                    lib_e = apple_store.get_all().get(apple_id)
-                    file_path = lib_e.file_path if lib_e else ""
-                if file_path and os.path.isfile(file_path):
-                    write_cover(file_path, tmp_path)
-                if apple_store:
-                    lib_e = apple_store.get_all().get(apple_id)
-                    if lib_e:
-                        lib_e.has_artwork = True
-            # Set artwork in Apple Music — batch single call
-            set_artwork_batch(cover_entries, tmp_path)
-            count += 1  # counted only after successful application
-        except Exception as exc:  # noqa: BLE001
-            from music_manager.core.logger import log_event  # noqa: PLC0415
+                from music_manager.core.logger import log_event  # noqa: PLC0415
 
-            log_event("fix_cover_failed", cover_url=cover_url, error=str(exc))
-        finally:
-            if tmp_path:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+                log_event("fix_cover_download_failed", cover_url=cover_url)
+            try:
+                if not tmp_path:
+                    raise FileNotFoundError("cover download failed")
+                # Write cover to audio files via mutagen (M4A + MP3)
+                for apple_id in cover_entries:
+                    entry = tracks_store.get_by_apple_id(apple_id)
+                    file_path = entry.get("file_path", "") if entry else ""
+                    if not file_path and apple_store:
+                        lib_e = apple_store.get_all().get(apple_id)
+                        file_path = lib_e.file_path if lib_e else ""
+                    if file_path and os.path.isfile(file_path):
+                        write_cover(file_path, tmp_path)
+                    if apple_store:
+                        lib_e = apple_store.get_all().get(apple_id)
+                        if lib_e:
+                            lib_e.has_artwork = True
+                # Set artwork in Apple Music — batch single call
+                set_artwork_batch(cover_entries, tmp_path)
+                count += 1  # counted only after successful application
+            except Exception as exc:  # noqa: BLE001
+                from music_manager.core.logger import log_event  # noqa: PLC0415
+
+                log_event("fix_cover_failed", cover_url=cover_url, error=str(exc))
+            # TemporaryDirectory removes the cover and the folder itself
 
     tracks_store.save()
     return count, explicit_queue
@@ -364,55 +358,65 @@ def apply_explicit_batch(
     mp3_items: list[tuple[str, str, bool]] = []
 
     for apple_id, is_explicit in explicit_queue:
-        entry = tracks_store.get_by_apple_id(apple_id)
-        file_path = entry.get("file_path", "") if entry else ""
-        if not file_path or not os.path.isfile(file_path):
-            if apple_store:
-                lib_entry = apple_store.get_all().get(apple_id)
-                file_path = lib_entry.file_path if lib_entry else ""
-        if not file_path or not os.path.isfile(file_path):
+        file_path = _current_file_path(apple_id, tracks_store, apple_store)
+        if not file_path:
+            log_event("explicit_file_not_found", apple_id=apple_id)
             continue
-        if file_path.endswith(".m4a"):
+        if file_path.lower().endswith(".m4a"):
             m4a_items.append((apple_id, file_path, is_explicit))
         else:
             mp3_items.append((apple_id, file_path, is_explicit))
 
-    # Phase 1: M4A fixes (fast — rtng + refresh)
+    # Phase 1: M4A fixes — rtng tag per file, then ONE Apple Music refresh
+    refreshed_ids: list[str] = []
     for apple_id, file_path, is_explicit in m4a_items:
         done += 1
         if on_progress:
             on_progress(done, total)
         try:
             _apply_explicit_m4a(apple_id, file_path, is_explicit)
-            tracks_store.update(apple_id, {"explicit": is_explicit})
-            applied.append(Divergence(apple_id, "explicit", "", str(is_explicit)))
-            if apple_store:
-                lib_e = apple_store.get_all().get(apple_id)
-                if lib_e:
-                    lib_e.explicit = is_explicit
         except Exception as exc:  # noqa: BLE001
-            from music_manager.core.logger import log_event as _log  # noqa: PLC0415
+            log_event("explicit_m4a_failed", apple_id=apple_id, error=str(exc))
+            continue
+        refreshed_ids.append(apple_id)
+        tracks_store.update(apple_id, {"explicit": is_explicit})
+        applied.append(Divergence(apple_id, "explicit", "", str(is_explicit)))
+        _set_library_explicit(apple_store, apple_id, is_explicit)
+    if refreshed_ids:
+        refresh_tracks(refreshed_ids)
 
-            _log("explicit_m4a_failed", apple_id=apple_id, error=str(exc))
+    # Phase 2: MP3 → M4A — ffmpeg in parallel, then one batched Apple Music swap
+    conversions: list[tuple[str, str]] = []
+    explicit_by_id: dict[str, bool] = {}
+    if mp3_items:
+        workers = min(_FFMPEG_WORKERS, len(mp3_items))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                (
+                    apple_id,
+                    is_explicit,
+                    pool.submit(convert_to_m4a, path, apple_id, is_explicit, tracks_store),
+                )
+                for apple_id, path, is_explicit in mp3_items
+            ]
+            for apple_id, is_explicit, future in futures:
+                done += 1
+                if on_progress:
+                    on_progress(done, total)
+                try:
+                    conversions.append((apple_id, future.result()))
+                    explicit_by_id[apple_id] = is_explicit
+                except Exception as exc:  # noqa: BLE001
+                    log_event("explicit_convert_failed", apple_id=apple_id, error=str(exc))
 
-    # Phase 2: MP3 conversions (sequential — avoids ffmpeg CPU contention + Apple Music race)
-    for apple_id, fp, is_explicit in mp3_items:
-        done += 1
-        if on_progress:
-            on_progress(done, total)
-        try:
-            tmp_m4a = _ffmpeg_convert(fp, apple_id, is_explicit, tracks_store)
-            new_id = _import_converted(apple_id, tmp_m4a, tracks_store)
-            tracks_store.update(new_id, {"explicit": is_explicit})
-            applied.append(Divergence(new_id, "explicit", "", str(is_explicit)))
-            if apple_store:
-                lib_e = apple_store.get_all().get(new_id)
-                if lib_e:
-                    lib_e.explicit = is_explicit
-        except Exception as exc:  # noqa: BLE001
-            from music_manager.core.logger import log_event as _log  # noqa: PLC0415
-
-            _log("explicit_convert_failed", apple_id=apple_id, error=str(exc))
+    for old_id, new_id in replace_with_converted(conversions, tracks_store).items():
+        is_explicit = explicit_by_id[old_id]
+        if apple_store is not None:
+            old_deleted = tracks_store.get_by_apple_id(old_id) is None
+            apple_store.record_conversion(old_id, new_id, old_deleted=old_deleted)
+        tracks_store.update(new_id, {"explicit": is_explicit})
+        applied.append(Divergence(new_id, "explicit", "", str(is_explicit)))
+        _set_library_explicit(apple_store, new_id, is_explicit)
 
     tracks_store.save()
     return applied
@@ -446,7 +450,38 @@ def ignore_album(album_title: str, preferences_path: str) -> None:
 
 _INT_FIELDS = {"track_number", "total_tracks", "disk_number", "year"}
 
+_FFMPEG_WORKERS = 4
+
 # ── Private Functions ────────────────────────────────────────────────────────
+
+
+def _current_file_path(apple_id: str, tracks_store: Tracks, apple_store: Apple | None) -> str:
+    """Path of the file behind ``apple_id`` right now ("" if none exists).
+
+    Apple Music renames files when metadata changes: after the metadata
+    batch of the same review, the stored path (and the scan cache) point to
+    a file that is gone. Music is then asked for the real location, which is
+    written back to the store.
+    """
+    entry = tracks_store.get_by_apple_id(apple_id)
+    file_path = str(entry.get("file_path") or "") if entry else ""
+    if file_path and os.path.isfile(file_path):
+        return file_path
+    location = track_location(apple_id) or ""
+    if location and os.path.isfile(location):
+        if entry is not None:
+            tracks_store.update(apple_id, {"file_path": location})
+        if apple_store is not None:
+            lib_entry = apple_store.get_all().get(apple_id)
+            if lib_entry is not None:
+                lib_entry.file_path = location
+        return location
+    if apple_store is not None:
+        lib_entry = apple_store.get_all().get(apple_id)
+        cached = lib_entry.file_path if lib_entry else ""
+        if cached and os.path.isfile(cached):
+            return cached
+    return ""
 
 
 def _to_apple_value(field_name: str, value: str) -> dict:
@@ -460,178 +495,26 @@ def _to_apple_value(field_name: str, value: str) -> dict:
     return {field_name: value}
 
 
-def _apply_explicit_m4a(apple_id: str, file_path: str, is_explicit: bool) -> str | None:
-    """Set explicit on M4A file + refresh Apple Music. Returns None (apple_id unchanged)."""
-    from mutagen.mp4 import MP4  # noqa: PLC0415
+def _apply_explicit_m4a(apple_id: str, file_path: str, is_explicit: bool) -> None:
+    """Write the explicit flag (rtng) into an M4A file.
 
-    from music_manager.services.apple import run_applescript  # noqa: PLC0415
+    Apple Music only notices after a refresh (batched by the caller).
+    ``apple_id`` identifies the track in logs/mocks; the file is the target.
+    """
+    from mutagen.mp4 import MP4  # noqa: PLC0415
 
     audio = MP4(file_path)
     audio["rtng"] = [1 if is_explicit else 0]
     audio.save()
-    from music_manager.services.apple import _esc  # noqa: PLC0415
-
-    run_applescript(
-        'tell application "Music"\n'
-        "    set t to first track of library playlist 1"
-        f' whose persistent ID is "{_esc(apple_id)}"\n'
-        "    refresh t\n"
-        "end tell"
-    )
-    return None
 
 
-def _ffmpeg_convert(
-    mp3_path: str,
-    apple_id: str,
-    is_explicit: bool,
-    tracks_store: Tracks,
-) -> str:
-    """Convert MP3 → M4A, copy metadata, set explicit. Returns tmp M4A path.
-
-    Thread-safe: only reads tracks_store and mp3 file, writes to new temp file.
-    """
-    import subprocess  # noqa: PLC0415
-    import tempfile  # noqa: PLC0415
-
-    from mutagen.mp3 import MP3  # noqa: PLC0415
-    from mutagen.mp4 import MP4  # noqa: PLC0415
-
-    tmp_m4a = tempfile.NamedTemporaryFile(suffix=".m4a", delete=False).name
-    try:
-        subprocess.run(
-            ["ffmpeg", "-i", mp3_path, "-c:a", "aac", "-b:a", "256k", "-vn", tmp_m4a, "-y"],
-            capture_output=True,
-            timeout=120,
-            check=True,
-        )
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        os.unlink(tmp_m4a)
-        raise RuntimeError(f"ffmpeg conversion failed: {mp3_path}")
-
-    try:
-        mp3 = MP3(mp3_path)
-    except Exception:  # noqa: BLE001
-        mp3 = None
-
-    m4a = MP4(tmp_m4a)
-    entry = tracks_store.get_by_apple_id(apple_id) or {}
-    m4a["\xa9nam"] = [entry.get("title", "")]
-    m4a["\xa9ART"] = [entry.get("artist", "")]
-    m4a["\xa9alb"] = [entry.get("album", "")]
-    if entry.get("genre"):
-        m4a["\xa9gen"] = [entry["genre"]]
-    if entry.get("release_date"):
-        m4a["\xa9day"] = [entry["release_date"][:4]]
-    if entry.get("album_artist"):
-        m4a["aART"] = [entry["album_artist"]]
-    track_num = entry.get("track_number")
-    total_tracks = entry.get("total_tracks")
-    if track_num:
-        m4a["trkn"] = [(int(track_num), int(total_tracks or 0))]
-    disk_num = entry.get("disk_number")
-    if disk_num:
-        m4a["disk"] = [(int(disk_num), int(entry.get("total_discs") or 0))]
-    isrc = entry.get("isrc", "")
-    if isrc:
-        m4a["----:com.apple.iTunes:ISRC"] = [isrc.encode("utf-8")]
-    m4a["rtng"] = [1 if is_explicit else 0]
-
-    if mp3 and mp3.tags:
-        for key in mp3.tags:
-            if key.startswith("APIC"):
-                apic = mp3.tags[key]
-                from mutagen.mp4 import MP4Cover  # noqa: PLC0415
-
-                fmt = MP4Cover.FORMAT_PNG if "png" in apic.mime else MP4Cover.FORMAT_JPEG
-                m4a["covr"] = [MP4Cover(apic.data, imageformat=fmt)]
-                break
-
-    m4a.save()
-    return tmp_m4a
-
-
-def _import_converted(apple_id: str, tmp_m4a: str, tracks_store: Tracks) -> str:
-    """Import converted M4A, delete old, restore playlists. Returns new apple_id."""
-    from music_manager.services.apple import (  # noqa: PLC0415
-        delete_tracks,
-        get_playlist_membership,
-        import_file,
-        rebuild_playlist,
-        run_applescript,
-    )
-
-    playlists = get_playlist_membership(apple_id)
-
-    # Import new BEFORE deleting old (safety: if import fails, old track preserved)
-    new_apple_id = import_file(tmp_m4a)
-
-    from music_manager.services.apple import _esc as esc_apple  # noqa: PLC0415
-
-    esc_id = esc_apple(new_apple_id)
-    run_applescript(
-        'tell application "Music"\n'
-        f'    set t to first track of library playlist 1 whose persistent ID is "{esc_id}"\n'
-        "    refresh t\n"
-        "end tell"
-    )
-
-    # Now safe to delete old
-    entry = tracks_store.get_by_apple_id(apple_id) or {}
-    tracks_store.remove(apple_id)
-    delete_tracks([apple_id])
-    entry["file_path"] = ""
-    tracks_store.add(new_apple_id, entry)
-
-    for playlist_name, ordered_ids in playlists:
-        new_ids = [new_apple_id if aid == apple_id else aid for aid in ordered_ids]
-        rebuild_playlist(playlist_name, new_ids)
-
-    try:
-        os.unlink(tmp_m4a)
-    except OSError:
-        pass
-
-    return new_apple_id
-
-
-def _prefetch_albums(
-    album_ids: list[int],
-    albums_store: Albums,
-    on_fetch: Callable[[int, int], None] | None = None,
-) -> None:
-    """Prefetch uncached albums in parallel (Deezer + iTunes API).
-
-    Results are applied sequentially to albums_store (not thread-safe).
-    """
-    from concurrent.futures import ThreadPoolExecutor, as_completed  # noqa: PLC0415
-
-    from music_manager.services.resolver import (  # noqa: PLC0415
-        deezer_get,
-        fetch_album_with_cover,
-    )
-
-    total = len(album_ids)
-
-    def _fetch_one(album_id: int) -> tuple[int, dict]:
-        """Fetch album data + tracklist from Deezer. Returns (album_id, data)."""
-        data = fetch_album_with_cover(album_id, albums_store)
-        if data and "_tracklist" not in data:
-            tracklist_data = deezer_get(f"/album/{album_id}/tracks?limit=100")
-            if tracklist_data:
-                data["_tracklist"] = tracklist_data.get("data", [])
-        return album_id, data
-
-    done = 0
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = {pool.submit(_fetch_one, aid): aid for aid in album_ids}
-        for future in as_completed(futures):
-            album_id, data = future.result()
-            if data:
-                albums_store.put(album_id, data)
-            done += 1
-            if on_fetch:
-                on_fetch(done, total)
+def _set_library_explicit(apple_store: Apple | None, apple_id: str, is_explicit: bool) -> None:
+    """Mirror the explicit flag in the in-memory library cache, if loaded."""
+    if apple_store is None:
+        return
+    library_entry = apple_store.get_all().get(apple_id)
+    if library_entry:
+        library_entry.explicit = is_explicit
 
 
 def _auto_fix_store(

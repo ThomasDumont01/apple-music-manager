@@ -4,21 +4,24 @@ Stage 1 (Searcher):   YouTube search + cover download — 1 thread, throttled
 Stage 2 (Downloader): YouTube download + strip tags — N threads, parallel
 Stage 3 (Importer):   Mutagen tag + Apple Music import — 1 thread, sequential
 
+Each stage reuses the per-track steps of pipeline/importer.py (same retry
+policy, same precise failure ``detail``, same store entry) — only the
+scheduling differs.
+
 Bounded queues between stages allow search/download/import to overlap.
 Crash safety: tracks_store saved every _SAVE_INTERVAL successful imports.
 """
 
-import os
 import queue
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
 
 from music_manager.core.config import Paths
 from music_manager.core.logger import log_event, log_worker_error
 from music_manager.core.models import PendingTrack, Track
+from music_manager.pipeline import importer as steps
 from music_manager.services.albums import Albums
 from music_manager.services.tracks import Tracks
 
@@ -27,10 +30,6 @@ from music_manager.services.tracks import Tracks
 _DOWNLOAD_WORKERS = 2
 _QUEUE_SIZE = 5
 _SAVE_INTERVAL = 10
-_DOWNLOAD_RETRIES = 3
-_RETRY_DELAYS = (3, 9)  # seconds between retries
-_DURATION_RATIO_MIN = 0.93
-_DURATION_RATIO_MAX = 1.07
 _POLL_TIMEOUT = 1.0  # seconds — queue poll interval for cancel checks
 
 _STOP = object()  # sentinel signaling end of queue
@@ -54,7 +53,6 @@ class BatchResult:
 class _SearchResult:
     track: Track
     cover_path: str
-    yt_url: str
     yt_candidates: list[dict]
     csv_title: str
     csv_artist: str
@@ -153,33 +151,9 @@ def run_import_pipeline(
             if on_progress:
                 on_progress(done_count[0], total)
 
-    def make_pending(
-        track: Track,
-        reason: str,
-        csv_title: str,
-        csv_artist: str,
-        csv_album: str,
-        dl_path: str = "",
-        actual_duration: int | None = None,
-        yt_candidates: list[dict] | None = None,
-    ) -> PendingTrack:
-        return PendingTrack(
-            reason=reason,
-            csv_title=csv_title or track.title,
-            csv_artist=csv_artist or track.artist,
-            csv_album=csv_album or track.album,
-            track=track,
-            dl_path=dl_path,
-            actual_duration=actual_duration or 0,
-            youtube_candidates=yt_candidates or [],
-        )
-
     # ── Stage 1: Searcher ────────────────────────────────────────────────
 
     def searcher() -> None:
-        from music_manager.pipeline.importer import download_cover  # noqa: PLC0415
-        from music_manager.services.youtube import search_by_isrc  # noqa: PLC0415
-
         try:
             while True:
                 try:
@@ -197,11 +171,10 @@ def run_import_pipeline(
                 track, csv_title, csv_artist, csv_album = item  # type: ignore[misc]
 
                 # Cover download (cached per album_id)
-                cover_path = download_cover(track, paths, albums_store)
+                cover_path = steps.download_cover(track, paths, albums_store)
 
                 # YouTube search (throttled globally)
-                candidates = search_by_isrc(track.isrc)
-
+                candidates, search_error = steps.search_candidates(track)
                 if not candidates:
                     log_event(
                         "import_track_failed",
@@ -209,29 +182,30 @@ def run_import_pipeline(
                         title=track.title,
                         artist=track.artist,
                         album=track.album,
-                        reason="youtube_not_found",
+                        reason="youtube_failed",
+                        detail=search_error,
                     )
                     record_pending(
-                        make_pending(
+                        steps.make_pending(
                             track,
                             "youtube_failed",
                             csv_title,
                             csv_artist,
                             csv_album,
+                            detail=search_error,
                         )
                     )
                     continue
 
-                sr = _SearchResult(
+                search_result = _SearchResult(
                     track=track,
                     cover_path=cover_path,
-                    yt_url=candidates[0]["url"],
-                    yt_candidates=candidates[1:],
+                    yt_candidates=candidates,
                     csv_title=csv_title,
                     csv_artist=csv_artist,
                     csv_album=csv_album,
                 )
-                if not safe_put(download_q, sr):
+                if not safe_put(download_q, search_result):
                     break
         except Exception as exc:  # noqa: BLE001
             log_worker_error(exc)
@@ -246,9 +220,6 @@ def run_import_pipeline(
     # ── Stage 2: Downloader ──────────────────────────────────────────────
 
     def downloader() -> None:
-        from music_manager.services.tagger import strip_youtube_tags  # noqa: PLC0415
-        from music_manager.services.youtube import download_track  # noqa: PLC0415
-
         try:
             while True:
                 try:
@@ -263,82 +234,77 @@ def run_import_pipeline(
                 if is_cancelled():
                     break
 
-                sr: _SearchResult = item  # type: ignore[assignment]
+                search_result: _SearchResult = item  # type: ignore[assignment]
+                track = search_result.track
+                candidates = search_result.yt_candidates
 
-                # Download, falling back to the alternative candidates when
-                # the best match is blocked or gone.
-                fallback_urls = [str(c.get("url") or "") for c in sr.yt_candidates]
-                dl_path, actual_duration, used_url = _download_any(
-                    [sr.yt_url, *fallback_urls],
-                    paths.tmp_dir,
-                    download_track,
+                # Falls back to the next candidates when the best is blocked
+                dl_path, actual_duration, used_index, download_error = steps.download_first_usable(
+                    candidates, paths.tmp_dir
                 )
 
-                if dl_path:
-                    strip_youtube_tags(dl_path)
-
                 if dl_path is None:
+                    detail = download_error or steps.ERROR_OTHER
                     log_event(
                         "import_track_failed",
-                        isrc=sr.track.isrc,
-                        title=sr.track.title,
-                        artist=sr.track.artist,
-                        reason="download_failed",
-                        url=sr.yt_url,
-                        candidates_tried=1 + len(fallback_urls),
+                        isrc=track.isrc,
+                        title=track.title,
+                        artist=track.artist,
+                        reason="youtube_failed",
+                        detail=detail,
+                        candidates_tried=len(candidates),
                     )
                     record_pending(
-                        make_pending(
-                            sr.track,
+                        steps.make_pending(
+                            track,
                             "youtube_failed",
-                            sr.csv_title,
-                            sr.csv_artist,
-                            sr.csv_album,
-                            yt_candidates=sr.yt_candidates,
+                            search_result.csv_title,
+                            search_result.csv_artist,
+                            search_result.csv_album,
+                            detail=detail,
+                            youtube_candidates=candidates,
                         )
                     )
                     continue
 
-                remaining = [c for c in sr.yt_candidates if str(c.get("url") or "") != used_url]
-
-                # Duration check
-                if actual_duration and sr.track.duration:
-                    ratio = actual_duration / sr.track.duration
-                    if ratio < _DURATION_RATIO_MIN or ratio > _DURATION_RATIO_MAX:
-                        log_event(
-                            "import_track_failed",
-                            isrc=sr.track.isrc,
-                            title=sr.track.title,
-                            artist=sr.track.artist,
-                            reason="duration_suspect",
-                            expected=sr.track.duration,
-                            actual=actual_duration,
-                            ratio=round(ratio, 3),
+                if steps.is_duration_suspect(actual_duration, track.duration):
+                    log_event(
+                        "import_track_failed",
+                        isrc=track.isrc,
+                        title=track.title,
+                        artist=track.artist,
+                        reason="duration_suspect",
+                        expected=track.duration,
+                        actual=actual_duration,
+                    )
+                    record_pending(
+                        steps.make_pending(
+                            track,
+                            "duration_suspect",
+                            search_result.csv_title,
+                            search_result.csv_artist,
+                            search_result.csv_album,
+                            dl_path=dl_path,
+                            actual_duration=actual_duration,
+                            youtube_candidates=[
+                                candidate
+                                for index, candidate in enumerate(candidates)
+                                if index != used_index
+                            ],
                         )
-                        record_pending(
-                            make_pending(
-                                sr.track,
-                                "duration_suspect",
-                                sr.csv_title,
-                                sr.csv_artist,
-                                sr.csv_album,
-                                dl_path=dl_path,
-                                actual_duration=actual_duration,
-                                yt_candidates=remaining,
-                            )
-                        )
-                        continue
+                    )
+                    continue
 
-                dr = _DownloadResult(
-                    track=sr.track,
-                    cover_path=sr.cover_path,
+                download_result = _DownloadResult(
+                    track=track,
+                    cover_path=search_result.cover_path,
                     audio_path=dl_path,
                     actual_duration=actual_duration,
-                    csv_title=sr.csv_title,
-                    csv_artist=sr.csv_artist,
-                    csv_album=sr.csv_album,
+                    csv_title=search_result.csv_title,
+                    csv_artist=search_result.csv_artist,
+                    csv_album=search_result.csv_album,
                 )
-                if not safe_put(import_q, dr):
+                if not safe_put(import_q, download_result):
                     break
 
         except Exception as exc:  # noqa: BLE001
@@ -356,9 +322,6 @@ def run_import_pipeline(
     # ── Stage 3: Importer ────────────────────────────────────────────────
 
     def importer() -> None:
-        from music_manager.services.apple import import_file  # noqa: PLC0415
-        from music_manager.services.tagger import tag_audio_file  # noqa: PLC0415
-
         imports_since_save = 0
 
         try:
@@ -375,59 +338,22 @@ def run_import_pipeline(
                 if is_cancelled():
                     break
 
-                dr: _DownloadResult = item  # type: ignore[assignment]
+                download_result: _DownloadResult = item  # type: ignore[assignment]
+                track = download_result.track
 
-                # Tag audio file
-                if not tag_audio_file(dr.audio_path, dr.track, cover_path=dr.cover_path):
-                    log_event(
-                        "tag_failed",
-                        title=dr.track.title,
-                        artist=dr.track.artist,
-                        path=dr.audio_path,
-                    )
-
-                # Apple Music import (sequential — OS limitation)
-                try:
-                    apple_id = import_file(dr.audio_path)
-                except RuntimeError as exc:
-                    _cleanup_file(dr.audio_path)
-                    log_event(
-                        "apple_import_failed",
-                        title=dr.track.title,
-                        artist=dr.track.artist,
-                        error=str(exc)[:200],
-                    )
-                    record_pending(
-                        make_pending(
-                            dr.track,
-                            "apple_import_failed",
-                            dr.csv_title,
-                            dr.csv_artist,
-                            dr.csv_album,
-                        )
-                    )
-                    continue
-
-                # Update store
-                dr.track.apple_id = apple_id
-                dr.track.status = "done"
-                dr.track.origin = "imported"
-                dr.track.imported_at = datetime.now().isoformat(timespec="seconds")
-                dr.track.csv_title = dr.csv_title or dr.track.title
-                dr.track.csv_artist = dr.csv_artist or dr.track.artist
-                dr.track.csv_album = dr.csv_album or dr.track.album
-
-                tracks_store.add(apple_id, dr.track.to_dict())
-
-                log_event(
-                    "import_done",
-                    isrc=dr.track.isrc,
-                    title=dr.track.title,
-                    artist=dr.track.artist,
-                    apple_id=apple_id,
+                # Tag + Apple Music import (sequential — OS limitation) + store
+                pending = steps.finalize_import(
+                    track,
+                    download_result.audio_path,
+                    download_result.cover_path,
+                    tracks_store,
+                    download_result.csv_title or track.title,
+                    download_result.csv_artist or track.artist,
+                    download_result.csv_album or track.album,
                 )
-
-                _cleanup_file(dr.audio_path)
+                if pending is not None:
+                    record_pending(pending)
+                    continue
                 record_success()
 
                 # Periodic crash-safe save
@@ -443,22 +369,19 @@ def run_import_pipeline(
 
     threads: list[threading.Thread] = []
 
-    t_search = threading.Thread(target=searcher, name="pipeline-search", daemon=True)
-    threads.append(t_search)
-
-    for i in range(_DOWNLOAD_WORKERS):
-        t_dl = threading.Thread(
-            target=downloader,
-            name=f"pipeline-download-{i}",
-            daemon=True,
+    threads.append(threading.Thread(target=searcher, name="pipeline-search", daemon=True))
+    for worker_index in range(_DOWNLOAD_WORKERS):
+        threads.append(
+            threading.Thread(
+                target=downloader,
+                name=f"pipeline-download-{worker_index}",
+                daemon=True,
+            )
         )
-        threads.append(t_dl)
+    threads.append(threading.Thread(target=importer, name="pipeline-import", daemon=True))
 
-    t_import = threading.Thread(target=importer, name="pipeline-import", daemon=True)
-    threads.append(t_import)
-
-    for t in threads:
-        t.start()
+    for thread in threads:
+        thread.start()
 
     # Feed tracks into search queue
     for item in tracks:
@@ -470,8 +393,8 @@ def run_import_pipeline(
     safe_put(search_q, _STOP)
 
     # Wait for all threads to finish
-    for t in threads:
-        t.join()
+    for thread in threads:
+        thread.join()
 
     # Final save
     tracks_store.save()
@@ -486,62 +409,3 @@ def run_import_pipeline(
     )
 
     return result
-
-
-# ── Private Functions ────────────────────────────────────────────────────────
-
-
-def _download_with_retry(
-    url: str,
-    output_dir: str,
-    download_fn: Callable[[str, str], tuple[str, int | None]],
-) -> tuple[str | None, int | None]:
-    """Download with exponential backoff (3 attempts: 3s, 9s delays).
-
-    Permanent failures (403, deleted video) skip the retries — hammering a URL
-    YouTube refuses to serve only costs time and rate-limit budget.
-    """
-    from music_manager.services.youtube import (  # noqa: PLC0415
-        ERROR_OTHER,
-        ERROR_RATE_LIMITED,
-        ERROR_TIMEOUT,
-        DownloadError,
-    )
-
-    retryable = {ERROR_TIMEOUT, ERROR_RATE_LIMITED, ERROR_OTHER}
-    for attempt in range(_DOWNLOAD_RETRIES):
-        try:
-            return download_fn(url, output_dir)
-        except DownloadError as exc:
-            if exc.code not in retryable or attempt >= _DOWNLOAD_RETRIES - 1:
-                return None, None
-            time.sleep(_RETRY_DELAYS[attempt])
-        except RuntimeError:
-            if attempt >= _DOWNLOAD_RETRIES - 1:
-                return None, None
-            time.sleep(_RETRY_DELAYS[attempt])
-    return None, None  # pragma: no cover
-
-
-def _download_any(
-    urls: list[str],
-    output_dir: str,
-    download_fn: Callable[[str, str], tuple[str, int | None]],
-) -> tuple[str | None, int | None, str]:
-    """Try each URL in order. Returns ``(path, duration, used_url)``."""
-    for url in urls:
-        if not url:
-            continue
-        dl_path, duration = _download_with_retry(url, output_dir, download_fn)
-        if dl_path is not None:
-            return dl_path, duration, url
-    return None, None, ""
-
-
-def _cleanup_file(filepath: str) -> None:
-    """Remove a single temporary file."""
-    if filepath:
-        try:
-            os.remove(filepath)
-        except OSError:
-            pass

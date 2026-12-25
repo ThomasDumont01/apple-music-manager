@@ -16,6 +16,7 @@ from music_manager.services.albums import Albums
 from music_manager.services.tracks import Tracks
 
 _PATCH = "music_manager.options.fix_metadata"
+_RES = "music_manager.services.resolver"
 
 
 def _make_apple(entries: dict[str, LibraryEntry]) -> MagicMock:
@@ -80,7 +81,8 @@ def test_find_divergences_detects_title_diff(tmp_path: Path) -> None:
 
     with (
         patch(f"{_PATCH}.fetch_album_with_cover", return_value=album_data),
-        patch(f"{_PATCH}.deezer_get", return_value=tracklist),
+        patch(f"{_RES}.fetch_album_with_cover", return_value=album_data),
+        patch(f"{_RES}.deezer_get", return_value=tracklist),
     ):
         result = find_all_divergences(tracks, albums, apple, prefs_path)
 
@@ -150,7 +152,8 @@ def test_find_divergences_no_diff_when_matching(tmp_path: Path) -> None:
 
     with (
         patch(f"{_PATCH}.fetch_album_with_cover", return_value=album_data),
-        patch(f"{_PATCH}.deezer_get", return_value=tracklist),
+        patch(f"{_RES}.fetch_album_with_cover", return_value=album_data),
+        patch(f"{_RES}.deezer_get", return_value=tracklist),
     ):
         result = find_all_divergences(tracks, albums, apple, prefs_path)
 
@@ -213,7 +216,8 @@ def test_find_divergences_skips_refused(tmp_path: Path) -> None:
 
     with (
         patch(f"{_PATCH}.fetch_album_with_cover", return_value=album_data),
-        patch(f"{_PATCH}.deezer_get", return_value=tracklist),
+        patch(f"{_RES}.fetch_album_with_cover", return_value=album_data),
+        patch(f"{_RES}.deezer_get", return_value=tracklist),
     ):
         result = find_all_divergences(tracks, albums, apple, prefs_path)
 
@@ -252,10 +256,14 @@ def test_find_divergences_skips_ignored_album(tmp_path: Path) -> None:
         "album_artist": "",
     }
 
-    with patch(f"{_PATCH}.fetch_album_with_cover", return_value=album_data):
+    with (
+        patch(f"{_PATCH}.fetch_album_with_cover", return_value=album_data),
+        patch(f"{_PATCH}.prefetch_albums") as mock_prefetch,
+    ):
         result = find_all_divergences(tracks, albums, apple, prefs_path)
 
     assert len(result) == 0
+    mock_prefetch.assert_not_called()  # ignored album → no API call
 
 
 def test_find_divergences_skips_unidentified(tmp_path: Path) -> None:

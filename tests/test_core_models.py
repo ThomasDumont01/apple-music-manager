@@ -173,3 +173,37 @@ def test_track_usage_stats_roundtrip():
     assert restored.play_count == 128
     assert restored.last_played == "2025-11-20"
     assert restored.added_date == "2024-01-01"
+
+
+# ── Discovery fields (skip_count, artist_id) ────────────────────────────────
+
+
+def test_track_discovery_fields_default_zero() -> None:
+    from music_manager.core.models import LibraryEntry, Track  # noqa: PLC0415
+
+    track = Track(isrc="X", title="T", artist="A", album="B")
+    assert track.skip_count == 0
+    assert track.artist_id == 0
+    entry = LibraryEntry(apple_id="AP", title="T", artist="A", album="B")
+    assert entry.skip_count == 0
+
+
+def test_track_discovery_fields_roundtrip() -> None:
+    from music_manager.core.models import LibraryEntry, Track  # noqa: PLC0415
+
+    track = Track(isrc="X", title="T", artist="A", album="B", skip_count=4, artist_id=27)
+    restored = Track.from_dict(track.to_dict())
+    assert restored.skip_count == 4
+    assert restored.artist_id == 27
+    entry = LibraryEntry.from_dict({"apple_id": "AP", "title": "", "artist": "", "album": "",
+                                    "skip_count": 7})
+    assert entry.skip_count == 7
+
+
+def test_legacy_track_without_discovery_fields_loads() -> None:
+    """tracks.json written before skip_count/artist_id still loads (defaults 0)."""
+    from music_manager.core.models import Track  # noqa: PLC0415
+
+    restored = Track.from_dict({"isrc": "X", "title": "T", "artist": "A", "album": "B"})
+    assert restored.skip_count == 0
+    assert restored.artist_id == 0

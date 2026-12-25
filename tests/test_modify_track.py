@@ -157,16 +157,82 @@ def test_edit_metadata_album_updates_all_tracks(tmp_path: Path) -> None:
         TrackMatch(apple_id="A2", title="T2", artist="Art", album="Al", isrc="", deezer_id=0),
     ]
 
-    with patch("music_manager.services.apple.update_track"):
+    with patch("music_manager.services.apple.update_tracks_batch") as mock_batch:
         result = edit_metadata_album(album_tracks, {"genre": "Rock"}, store)
 
     assert result.success is True
+    mock_batch.assert_called_once_with({"A1": {"genre": "Rock"}, "A2": {"genre": "Rock"}})
     a1 = store.get_by_apple_id("A1")
     a2 = store.get_by_apple_id("A2")
     assert a1 is not None
     assert a2 is not None
     assert a1["genre"] == "Rock"
     assert a2["genre"] == "Rock"
+
+
+def test_edit_metadata_album_no_fields_no_call(tmp_path: Path) -> None:
+    store = Tracks(str(tmp_path / "tracks.json"))
+    with patch("music_manager.services.apple.update_tracks_batch") as mock_batch:
+        result = edit_metadata_album([], {}, store)
+    assert result.error == "no_fields"
+    mock_batch.assert_not_called()
+
+
+def test_edit_metadata_album_title_change_reindexes(tmp_path: Path) -> None:
+    """Store indexes follow album-wide edits (artist rename)."""
+    store = Tracks(str(tmp_path / "tracks.json"))
+    store.add("A1", {"title": "T1", "artist": "Old", "deezer_id": 1})
+    album_tracks = [
+        TrackMatch(apple_id="A1", title="T1", artist="Old", album="Al", isrc="", deezer_id=0)
+    ]
+    with patch("music_manager.services.apple.update_tracks_batch"):
+        edit_metadata_album(album_tracks, {"artist": "Nouvel Artiste"}, store)
+    assert store.get_by_title_artist("t1", "old") is None
+    assert store.get_by_title_artist("t1", "nouvel artiste") is not None
+
+
+# ── change_cover_album ────────────────────────────────────────────────────
+
+
+def test_change_cover_album_single_batch_call(tmp_path: Path) -> None:
+    from music_manager.core.config import Paths  # noqa: PLC0415
+    from music_manager.options.modify_track import change_cover_album  # noqa: PLC0415
+
+    cover = tmp_path / "cover.jpg"
+    cover.write_bytes(b"jpg")
+    album_tracks = [
+        TrackMatch(apple_id=f"A{index}", title="T", artist="A", album="Al", isrc="", deezer_id=0)
+        for index in range(3)
+    ]
+    progress: list[tuple[int, int]] = []
+    with (
+        patch("music_manager.services.resolver.download_cover_file", return_value=str(cover)),
+        patch("music_manager.services.apple.set_artwork_batch") as mock_batch,
+    ):
+        result = change_cover_album(
+            album_tracks,
+            "https://cdn.dzcdn.net/x.jpg",
+            Paths(str(tmp_path / "data")),
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+
+    assert result.success is True
+    mock_batch.assert_called_once_with(["A0", "A1", "A2"], str(cover))
+    assert progress[-1] == (3, 3)
+    assert not cover.exists()
+
+
+def test_change_cover_album_download_failure(tmp_path: Path) -> None:
+    from music_manager.core.config import Paths  # noqa: PLC0415
+    from music_manager.options.modify_track import change_cover_album  # noqa: PLC0415
+
+    with (
+        patch("music_manager.services.resolver.download_cover_file", return_value=""),
+        patch("music_manager.services.apple.set_artwork_batch") as mock_batch,
+    ):
+        result = change_cover_album([], "https://x", Paths(str(tmp_path / "data")))
+    assert result.error == "cover_download_failed"
+    mock_batch.assert_not_called()
 
 
 # ── search_covers ─────────────────────────────────────────────────────────
@@ -176,3 +242,70 @@ def test_search_covers_returns_empty_on_no_album(tmp_path: Path) -> None:
     """Empty album title returns empty list."""
     result = search_covers("", "Artist")
     assert result == []
+
+
+# ── Apple Music write failures propagate ─────────────────────────────────────
+
+
+def test_edit_metadata_album_apple_failure_reported(tmp_path: Path) -> None:
+    """Apple refused/timed out → failure surfaced, store left as Apple Music is."""
+    store = Tracks(str(tmp_path / "tracks.json"))
+    store.add("A1", {"title": "T1", "artist": "Art", "genre": "Pop"})
+    album_tracks = [
+        TrackMatch(apple_id="A1", title="T1", artist="Art", album="Al", isrc="", deezer_id=0)
+    ]
+    with patch("music_manager.services.apple.update_tracks_batch", return_value=False):
+        result = edit_metadata_album(album_tracks, {"genre": "Rock"}, store)
+    assert result.success is False
+    assert result.error == "apple_update_failed"
+    entry = store.get_by_apple_id("A1")
+    assert entry is not None and entry["genre"] == "Pop"
+
+
+def test_edit_metadata_track_apple_failure_reported(tmp_path: Path) -> None:
+    from music_manager.options.modify_track import edit_metadata_track  # noqa: PLC0415
+
+    store = Tracks(str(tmp_path / "tracks.json"))
+    store.add("A1", {"title": "T1", "artist": "Art"})
+    with patch("music_manager.services.apple.update_track", return_value=False):
+        result = edit_metadata_track("A1", {"title": "New"}, store)
+    assert result.success is False
+    assert result.error == "apple_update_failed"
+    entry = store.get_by_apple_id("A1")
+    assert entry is not None and entry["title"] == "T1"
+
+
+def test_change_cover_album_apple_failure_reported(tmp_path: Path) -> None:
+    from music_manager.core.config import Paths  # noqa: PLC0415
+    from music_manager.options.modify_track import change_cover_album  # noqa: PLC0415
+
+    cover = tmp_path / "cover.jpg"
+    cover.write_bytes(b"jpg")
+    album_tracks = [
+        TrackMatch(apple_id="A1", title="T", artist="A", album="Al", isrc="", deezer_id=0)
+    ]
+    with (
+        patch("music_manager.services.resolver.download_cover_file", return_value=str(cover)),
+        patch("music_manager.services.apple.set_artwork_batch", return_value=False),
+    ):
+        result = change_cover_album(album_tracks, "https://x", Paths(str(tmp_path / "data")))
+    assert result.success is False
+    assert result.error == "apple_artwork_failed"
+    assert not cover.exists()  # temp cover still cleaned
+
+
+def test_change_cover_track_apple_failure_reported(tmp_path: Path) -> None:
+    from music_manager.core.config import Paths  # noqa: PLC0415
+    from music_manager.options.modify_track import change_cover_track  # noqa: PLC0415
+
+    cover = tmp_path / "cover.jpg"
+    cover.write_bytes(b"jpg")
+    store = Tracks(str(tmp_path / "tracks.json"))
+    with (
+        patch("music_manager.services.resolver.download_cover_file", return_value=str(cover)),
+        patch("music_manager.services.apple.set_artwork", return_value=False),
+    ):
+        result = change_cover_track("A1", "https://x", store, Paths(str(tmp_path / "data")))
+    assert result.success is False
+    assert result.error == "apple_artwork_failed"
+    assert not cover.exists()

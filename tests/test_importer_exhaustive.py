@@ -7,11 +7,11 @@ from unittest.mock import patch
 from music_manager.core.config import Paths
 from music_manager.core.models import PendingTrack, Track
 from music_manager.pipeline.importer import (
-    _download_first_usable,
     _download_with_retry,
     cleanup_covers,
     discard_pending,
     download_cover,
+    download_first_usable,
     import_resolved_track,
 )
 from music_manager.services.albums import Albums
@@ -249,7 +249,7 @@ def test_download_falls_back_to_next_candidate(mock_dl, mock_sleep) -> None:
         ("/tmp/second.m4a", 200),
     ]
     candidates = [{"url": "first"}, {"url": "second"}]
-    path, dur, index, error = _download_first_usable(candidates, "/tmp")
+    path, dur, index, error = download_first_usable(candidates, "/tmp")
     assert path == "/tmp/second.m4a"
     assert index == 1
     assert error == ""
@@ -257,9 +257,9 @@ def test_download_falls_back_to_next_candidate(mock_dl, mock_sleep) -> None:
 
 @patch(f"{_PATCH}.time.sleep")
 @patch(f"{_PATCH}.download_track", side_effect=DownloadError("gone", ERROR_UNAVAILABLE))
-def test_download_first_usable_reports_last_error(mock_dl, mock_sleep) -> None:
+def testdownload_first_usable_reports_last_error(mock_dl, mock_sleep) -> None:
     """Every candidate exhausted → the last failure code reaches the caller."""
-    path, _, index, error = _download_first_usable([{"url": "a"}, {"url": "b"}], "/tmp")
+    path, _, index, error = download_first_usable([{"url": "a"}, {"url": "b"}], "/tmp")
     assert path is None
     assert index == -1
     assert error == ERROR_UNAVAILABLE

@@ -4,19 +4,21 @@ import os
 import subprocess
 from typing import TYPE_CHECKING
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import ScrollableContainer, Vertical
-from textual.screen import Screen
 from textual.widgets import Input, Static
+
+from music_manager.ui.screens._base import BaseScreen
 
 if TYPE_CHECKING:
     from music_manager.ui.screens._protocol import MenuScreenProto
 
     # Let the type checker see mixin methods on self
-    class _Base(Screen, MenuScreenProto): ...  # type: ignore[misc]
+    class _Base(BaseScreen, MenuScreenProto): ...  # type: ignore[misc]
 else:
-    _Base = Screen
+    _Base = BaseScreen
 
 from music_manager.core.config import Paths
 from music_manager.core.io import load_csv
@@ -26,21 +28,49 @@ from music_manager.options.modify_track import AlbumMatch, TrackMatch
 from music_manager.services.albums import Albums
 from music_manager.services.tracks import Tracks
 from music_manager.ui.render import (
+    CONFIRM_ACCEPT,
+    cursor_line,
+    header,
+    hints,
     render_batch_decision,
-    render_help,
+    render_help_page,
     render_main_header,
     render_menu_options,
-    render_sub_header,
+    stack,
+    status,
 )
-from music_manager.ui.styles import CHECK
+from music_manager.ui.styles import CHECK, TONE, WARN
 from music_manager.ui.text import (
+    APP_NAME,
     HELP_HELP,
     HELP_MAIN,
     HELP_SUB,
-    HELP_TEXT,
+    HELP_TITLE,
+    LINK_PLACEHOLDER,
+    MAIN_DISCOVERY,
+    MAIN_HELP,
+    MAIN_IDENTIFY,
+    MAIN_IDENTIFY_BADGE,
+    MAIN_IMPORT_ALL,
+    MAIN_MAINTENANCE,
+    MAIN_TOOLS,
     MAINTENANCE_ITEMS,
+    MAINTENANCE_TITLE,
+    PROMPT_QUIT,
+    QUIT_QUESTION,
+    SAVE_FAILED,
+    SEARCH_PLACEHOLDER,
     TOOLS_ITEMS,
+    TOOLS_TITLE,
+    Hints,
 )
+
+# ── Constants ──────────────────────────────────────────────────────────────
+
+CHROME_FALLBACK = 7
+"""Rows used by header + hints before the first layout pass (estimate)."""
+
+MENU_VIEWS = ("main", "tools", "maintenance")
 
 # ── Exceptions ─────────────────────────────────────────────────────────────
 
@@ -49,35 +79,27 @@ class _ImportCancelled(Exception):
     """Raised when user presses Esc during import."""
 
 
+# ── Public helpers ──────────────────────────────────────────────────────────
+
+
+def body_capacity(screen_height: int, blocks: list[tuple[int, int, int]], padding: int) -> int:
+    """Rows left for the body once chrome is placed.
+
+    blocks: (height, margin_top, margin_bottom) of each displayed chrome widget
+    (header, hints, inputs). Margins count: the hint bar sits one row below
+    the body, the header rule one row above it.
+    """
+    chrome = sum(height + top + bottom for height, top, bottom in blocks)
+    if chrome == 0:
+        chrome = CHROME_FALLBACK
+    return max(1, screen_height - chrome - padding)
+
+
 # ── Screen ──────────────────────────────────────────────────────────────────
 
 
 class MenuScreenCore(_Base):
     """Base class: state, compose, rendering, navigation dispatch."""
-
-    DEFAULT_CSS = """
-    MenuScreen {
-        layout: vertical;
-        overflow-y: auto;
-    }
-    #menu-scroll {
-        height: auto;
-    }
-    #menu-input {
-        margin: 0 0 0 2;
-        padding: 0;
-        height: 1;
-        border: none;
-        background: transparent;
-    }
-    #menu-search-input {
-        margin: 1 0 0 2;
-        padding: 0;
-        height: 1;
-        border: none;
-        background: transparent;
-    }
-    """
 
     BINDINGS = [
         Binding("up,k", "move(-1)", "Up", show=False),
@@ -88,6 +110,8 @@ class MenuScreenCore(_Base):
         Binding("a", "toggle_all", "Toggle all", show=False),
         Binding("s", "skip", "Skip", show=False),
         Binding("p", "preview", "Preview", show=False),
+        Binding("left", "adjust(-1)", "Decrease", show=False),
+        Binding("right", "adjust(1)", "Increase", show=False),
     ]
 
     def __init__(
@@ -114,6 +138,13 @@ class MenuScreenCore(_Base):
         self._cursor = 0
         self._items: list[tuple[str, str] | None] = []
         self._selectable: list[int] = []
+        self._quit_pending = False
+        self._import_cancel_pending = False
+        self._identify_cancel_pending = False
+        self._maintenance_message = ""
+        self._maintenance_details: tuple[str, ...] = ()
+        self._maintenance_confirm_label = ""
+        self._maintenance_move_target = ""
 
         # Import state
         self._import_queue: list[str] = []
@@ -206,7 +237,22 @@ class MenuScreenCore(_Base):
         self._identify_apple_ids: list[str] = []
         self._identify_best_edition: int = 0
 
-        # Recommendations state
+        # Découverte state
+        self._discovery_token = 0
+        self._discovery_counts: dict = {}
+        self._discovery_tracks: list[dict] = []
+        self._discovery_cursor = 0
+        self._discovery_state: dict = {}
+        self._discovery_cancel = False
+        self._discovery_cancel_pending = False
+        self._discovery_wait = ""
+        self._discovery_result: dict | None = None
+        self._discovery_settings: dict[str, int] = {}
+        self._discovery_settings_draft: dict[str, int] = {}
+        self._discovery_settings_cursor = 0
+        self._discovery_settings_buffer = ""
+        self._discovery_settings_error = ""
+        self._discovery_error = ""
 
         # Modify track state
         self._modify_track_items: list[tuple[str, str, str]] = []  # (label, suffix, apple_id)
@@ -228,14 +274,15 @@ class MenuScreenCore(_Base):
     def compose(self) -> ComposeResult:
         with Vertical(id="menu-content"):
             yield Static("", id="menu-header")
-            yield Input(placeholder="recherche...", id="menu-search-input")
+            yield Input(placeholder=SEARCH_PLACEHOLDER, id="menu-search-input")
             with ScrollableContainer(id="menu-scroll"):
                 yield Static("", id="menu-body")
-            yield Input(placeholder="collez le lien ici...", id="menu-input")
+            yield Input(placeholder=LINK_PLACEHOLDER, id="menu-input")
             yield Static("", id="menu-help")
 
     def on_mount(self) -> None:
         """Show main view."""
+        super().on_mount()
         # Prevent scroll container from capturing keyboard (up/down)
         self.query_one("#menu-scroll", ScrollableContainer).can_focus = False
 
@@ -249,45 +296,65 @@ class MenuScreenCore(_Base):
 
     # ── Widget updaters ────────────────────────────────────────────────────
 
-    def _set_header(self, content) -> None:
-        """Update header."""
-        self.query_one("#menu-header", Static).update(content)
-
-    def _set_body(self, content, check_scroll: bool = True) -> None:
-        """Update body. Auto-enables scroll if content overflows terminal."""
+    def _update_body(self, rendered, check_scroll: bool) -> None:
+        """Update body. Auto-enables scroll if content overflows the screen."""
         body = self.query_one("#menu-body", Static)
         body.display = True
-        body.update(content)
+        body.update(rendered)
         if check_scroll:
-            line_count = str(content).count("\n") + 1 if content else 0
-            if line_count > self.app.size.height - 7:
+            line_count = str(rendered).count("\n") + 1 if rendered else 0
+            capacity = self._body_capacity()
+            if line_count > capacity:
                 self._enable_scroll()
-                # Scroll to keep cursor (❯) visible
-                self._scroll_to_cursor(content)
+                self._scroll_to_cursor(rendered, capacity)
             else:
                 self._disable_scroll()
 
-    def _scroll_to_cursor(self, content) -> None:
-        """Scroll to keep the cursor marker visible."""
+    def _body_capacity(self) -> int:
+        """Rows available to the body: screen height minus header, hints, inputs."""
+        try:
+            blocks: list[tuple[int, int, int]] = []
+            for widget_id in ("#menu-header", "#menu-help", "#menu-input", "#menu-search-input"):
+                widget = self.query_one(widget_id)
+                if widget.display:
+                    margin = widget.styles.margin
+                    blocks.append((widget.outer_size.height, margin.top, margin.bottom))
+            content = self.query_one("#menu-content")
+            padding = content.styles.padding.top + content.styles.padding.bottom
+            return body_capacity(self.app.size.height, blocks, padding)
+        except Exception:  # noqa: BLE001
+            return max(1, self.app.size.height - CHROME_FALLBACK)
+
+    def _scroll_to_cursor(self, content, capacity: int) -> None:
+        """Scroll so the cursor line (from the render helpers) is centered."""
+        line = cursor_line(content)
+        if line is None:
+            return
         try:
             scroll = self.query_one("#menu-scroll", ScrollableContainer)
-            text = str(content)
-            lines = text.split("\n")
-            cursor_line = 0
-            for i, line in enumerate(lines):
-                if "❯" in line:
-                    cursor_line = i
-                    break
-            # Scroll so cursor line is roughly centered
-            visible_height = self.app.size.height - 7
-            target_y = max(0, cursor_line - visible_height // 2)
-            scroll.scroll_to(0, target_y, animate=False)
+            scroll.scroll_to(0, max(0, line - capacity // 2), animate=False)
         except Exception:  # noqa: BLE001
             pass
 
-    def _set_help(self, text: str, with_newline: bool = True) -> None:
-        """Update help."""
-        self.query_one("#menu-help", Static).update(render_help(text, with_newline))
+    def _set_prompt(self, question: str, pairs: Hints) -> None:
+        """Inline question in the hint bar (non-blocking confirmation)."""
+
+        def build() -> Text:
+            line = Text()
+            line.append(f"{WARN} ", style=TONE["warning"])
+            line.append(question)
+            line.append("   ")
+            line.append_text(hints(pairs))
+            return line
+
+        self._set_help_content(build)
+
+    def _on_width_change(self) -> None:
+        """Re-render the current view after a terminal resize (every view)."""
+        if self._view in MENU_VIEWS:
+            self._render_menu_header()
+            self._refresh_menu()
+        self._rerender()
 
     def _enable_scroll(self) -> None:
         """Enable scroll on body (for import view with many lines)."""
@@ -307,8 +374,13 @@ class MenuScreenCore(_Base):
         from music_manager.ui.render import render_cookies_prompt  # noqa: PLC0415
         from music_manager.ui.text import (  # noqa: PLC0415
             COOKIES_FOUND,
+            COOKIES_IGNORE,
             COOKIES_NOT_FOUND,
+            COOKIES_OPEN_SAFARI,
+            COOKIES_USE,
             COOKIES_WAIT_LOGIN,
+            HELP_CONTINUE,
+            HELP_NAV,
         )
 
         self._cookies_prompt_type = prompt_type
@@ -318,35 +390,31 @@ class MenuScreenCore(_Base):
             self._cookies_return_view = self._view
 
         if prompt_type == "found":
-            self._cookies_options = ["Utiliser les cookies Safari", "Ignorer"]
+            self._cookies_options = [COOKIES_USE, COOKIES_IGNORE]
             self._view = "cookies_prompt"
             self._set_body(
-                render_cookies_prompt(
+                lambda: render_cookies_prompt(
                     COOKIES_FOUND,
                     self._cookies_options,
                     self._cookies_cursor,
                 )
             )
-            self._set_help("↑↓  naviguer    ⏎  valider")
+            self._set_help(HELP_NAV)
         elif prompt_type == "missing":
-            self._cookies_options = ["Ouvrir Safari pour se connecter", "Ignorer"]
+            self._cookies_options = [COOKIES_OPEN_SAFARI, COOKIES_IGNORE]
             self._view = "cookies_prompt"
             self._set_body(
-                render_cookies_prompt(
+                lambda: render_cookies_prompt(
                     COOKIES_NOT_FOUND,
                     self._cookies_options,
                     self._cookies_cursor,
                 )
             )
-            self._set_help("↑↓  naviguer    ⏎  valider")
+            self._set_help(HELP_NAV)
         elif prompt_type == "wait_login":
-            from rich.text import Text as RichText  # noqa: PLC0415
-
             self._view = "cookies_wait_login"
-            body = RichText()
-            body.append(f"\n  {COOKIES_WAIT_LOGIN}", style="bold yellow")
-            self._set_body(body)
-            self._set_help("⏎  continuer")
+            self._set_body(lambda: status("warning", COOKIES_WAIT_LOGIN))
+            self._set_help(HELP_CONTINUE)
 
     def _cookies_select(self) -> None:
         """Enter on cookies prompt — resolve the choice."""
@@ -377,7 +445,7 @@ class MenuScreenCore(_Base):
         self._cookies_cursor = (self._cookies_cursor + direction) % len(options)
         prompt_type = getattr(self, "_cookies_prompt_type", "missing")
         msg = COOKIES_FOUND if prompt_type == "found" else COOKIES_NOT_FOUND
-        self._set_body(render_cookies_prompt(msg, options, self._cookies_cursor))
+        self._set_body(lambda: render_cookies_prompt(msg, options, self._cookies_cursor))
 
     # ── View switching ──────────────────────────────────────────────────────
 
@@ -388,6 +456,7 @@ class MenuScreenCore(_Base):
 
         self._view = view
         self._cursor = 0
+        self._quit_pending = False
         # Set return_to based on view hierarchy
         if view in ("tools", "maintenance", "help"):
             self._return_to = "main"
@@ -397,26 +466,22 @@ class MenuScreenCore(_Base):
         if view == "help":
             self._items = []
             self._selectable = []
-            from rich.text import Text  # noqa: PLC0415
-
-            self._set_header(Text.from_markup(HELP_TEXT))
-            self.query_one("#menu-body", Static).display = False
-            self._set_help(HELP_HELP, with_newline=False)
+            self._set_header(lambda: header(HELP_TITLE, crumb=(APP_NAME,)))
+            self._set_body(render_help_page)
+            self._set_help(HELP_HELP)
             return
 
         if view == "main":
             self._refresh_stats()
             self._items = self._build_main()
-            self._set_header(render_main_header(self._tracks_count, self._albums_count))
         elif view == "tools":
             self._refresh_stats()  # Update counts after operations
             self._items = list(TOOLS_ITEMS)
-            self._set_header(render_sub_header("Outils"))
         elif view == "maintenance":
             self._items = list(MAINTENANCE_ITEMS)
-            self._set_header(render_sub_header("Maintenance"))
         else:
             return
+        self._render_menu_header()
 
         self._selectable = [
             i for i, item in enumerate(self._items) if item is not None and item[0] != "__sep__"
@@ -425,12 +490,34 @@ class MenuScreenCore(_Base):
         self._refresh_menu()
         self._set_help(HELP_MAIN if view == "main" else HELP_SUB)
 
+    def _render_menu_header(self) -> None:
+        """Header of the current menu view (main / tools / maintenance)."""
+        if self._view == "main":
+            self._set_header(lambda: render_main_header(self._tracks_count, self._albums_count))
+        elif self._view == "tools":
+            self._set_header(lambda: header(TOOLS_TITLE, crumb=(APP_NAME,)))
+        elif self._view == "maintenance":
+            self._set_header(lambda: header(MAINTENANCE_TITLE, crumb=(APP_NAME,)))
+
     def _save_all(self) -> None:
-        """Flush tracks + albums stores to disk if dirty."""
-        if self._tracks_store:
-            self._tracks_store.save()
-        if self._albums_store:
-            self._albums_store.save()
+        """Flush tracks + albums stores to disk if dirty.
+
+        A write failure (full disk…) keeps the stores dirty so the next
+        save retries, and tells the user instead of crashing the UI.
+        """
+        try:
+            if self._tracks_store:
+                self._tracks_store.save()
+            if self._albums_store:
+                self._albums_store.save()
+        except OSError as exc:
+            from music_manager.core.logger import log_event  # noqa: PLC0415
+
+            log_event("save_failed", error=str(exc))
+            try:
+                self.app.notify(SAVE_FAILED, severity="error", timeout=10)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _refresh_stats(self) -> None:
         """Recompute stats from live tracks_store."""
@@ -442,27 +529,28 @@ class MenuScreenCore(_Base):
             {e.get("album", "") for e in all_tracks.values() if e.get("album")}
         )
         # Count identified — exclude permanently ignored tracks
-        from music_manager.core.io import load_json  # noqa: PLC0415
+        from music_manager.core.config import (  # noqa: PLC0415
+            ignored_track_key,
+            load_ignored_tracks,
+        )
 
-        ignored: set[str] = set()
-        if self._paths:
-            prefs = load_json(self._paths.preferences_path)
-            raw = prefs.get("ignored_tracks", [])
-            if isinstance(raw, list):
-                ignored = set(raw)
-
+        ignored = load_ignored_tracks(self._paths.preferences_path) if self._paths else set()
         self._identified_count = sum(
             1
-            for e in all_tracks.values()
-            if e.get("deezer_id")
-            or f"{(e.get('title') or '').lower()}::{(e.get('artist') or '').lower()}" in ignored
+            for entry in all_tracks.values()
+            if entry.get("deezer_id")
+            or ignored_track_key(entry.get("title"), entry.get("artist")) in ignored
         )
 
     def _refresh_menu(self) -> None:
-        """Re-render menu body."""
-        self._set_body(
-            render_menu_options(self._items, self._selectable, self._cursor, self._view)
-        )
+        """Re-render menu body (main menu: launch-sync warning on top)."""
+
+        def build() -> Text:
+            menu = render_menu_options(self._items, self._selectable, self._cursor, self._view)
+            warning = self._menu_warning() if self._view == "main" else None
+            return stack(warning, Text(), menu) if warning is not None else menu
+
+        self._set_body(build)
 
     # ── Menu building ──────────────────────────────────────────────────────
 
@@ -472,9 +560,12 @@ class MenuScreenCore(_Base):
 
         unidentified = self._tracks_count - self._identified_count
         if unidentified > 0:
-            items.append(("identify", f"▶ Identifier la bibliothèque|{unidentified}|red"))
+            badge = MAIN_IDENTIFY_BADGE.format(count=unidentified)
+            items.append(("identify", f"{MAIN_IDENTIFY}|{badge}|cta"))
 
         from music_manager.ui.text import SECTION_PISTES, SECTION_PLAYLISTS  # noqa: PLC0415
+
+        items.append(("discovery", f"{MAIN_DISCOVERY}|{self._discovery_menu_badge()}|"))
 
         data_csvs = self._scan_csvs(os.path.dirname(self._requests_path))
         if data_csvs:
@@ -490,12 +581,12 @@ class MenuScreenCore(_Base):
         all_csvs = data_csvs + playlist_csvs
         if len(all_csvs) > 1:
             items.append(None)
-            items.append(("import_all", "Tout traiter"))
+            items.append(("import_all", MAIN_IMPORT_ALL))
 
         items.append(None)
-        items.append(("tools", "Outils"))
-        items.append(("maintenance", "Maintenance"))
-        items.append(("help", "Aide"))
+        items.append(("tools", MAIN_TOOLS))
+        items.append(("maintenance", MAIN_MAINTENANCE))
+        items.append(("help", MAIN_HELP))
         return items
 
     def _scan_csvs(self, directory: str) -> list[tuple[str, str]]:
@@ -514,13 +605,11 @@ class MenuScreenCore(_Base):
             total = len(rows)
             done = self._count_done(rows)
             label = os.path.splitext(name)[0]
-            if not total:
-                badge = CHECK
-            elif done >= total:
-                badge = CHECK
+            if not total or done >= total:
+                badge, style = CHECK, "done"
             else:
-                badge = f"{done}/{total}"
-            result.append((f"csv:{path}", f"{label}|{badge}|csv"))
+                badge, style = f"{done}/{total}", "partial"
+            result.append((f"csv:{path}", f"{label}|{badge}|{style}"))
         return result
 
     def _count_done(self, rows: list[dict]) -> int:
@@ -547,7 +636,12 @@ class MenuScreenCore(_Base):
 
     def action_move(self, direction: int) -> None:
         """Move cursor."""
+        if self._quit_pending:
+            self._cancel_quit()
         if self._view in ("search_input", "modify_search", "modify_meta_edit"):
+            return
+        if self._view.startswith("discovery_"):
+            self._discovery_move(direction)
             return
         if self._view == "duplicates":
             self._dup_move(direction)
@@ -583,7 +677,7 @@ class MenuScreenCore(_Base):
             self._review_move(direction)
         elif self._view == "batch_decision":
             self._batch_cursor = (self._batch_cursor + direction) % 3
-            self._set_body(render_batch_decision(self._batch_cursor))
+            self._set_body(lambda: render_batch_decision(self._batch_cursor))
         elif self._view == "modify_results":
             if self._modify_selectable:
                 new = (self._modify_cursor + direction) % len(self._modify_selectable)
@@ -630,14 +724,26 @@ class MenuScreenCore(_Base):
                 pass
             self._preview_proc = None
 
+        if self._view.startswith("discovery_"):
+            self._discovery_select()
+            return
         if self._view == "duplicates":
             self._dup_select()
             return
         if self._view == "duplicates_playlist":
             self._dup_pl_select()
             return
+        if self._quit_pending:
+            self.app.exit()
+            return
+        if self._view == "importing" and self._import_cancel_pending:
+            self._confirm_import_cancel()
+            return
+        if self._view == "identifying" and self._identify_cancel_pending:
+            self._confirm_identify_cancel()
+            return
         if self._view == "maintenance_confirm":
-            if self._modify_cursor == 0:
+            if self._modify_cursor == CONFIRM_ACCEPT:
                 self._confirm_maintenance()
             else:
                 self._switch_view("maintenance")
@@ -745,6 +851,8 @@ class MenuScreenCore(_Base):
             self._start_modify()
         elif key == "identify":
             self._start_identify()
+        elif key == "discovery":
+            self._start_discovery()
         elif key in ("reset_failed", "delete_all", "move_data"):
             from music_manager.core.logger import log_event  # noqa: PLC0415
 
@@ -812,6 +920,9 @@ class MenuScreenCore(_Base):
         """S key."""
         if self._view == "search_input":
             return
+        if self._view.startswith("discovery_"):
+            self._discovery_shortcut()
+            return
         if self._view in ("duplicates", "duplicates_playlist"):
             self._dup_skip()
             return
@@ -864,6 +975,16 @@ class MenuScreenCore(_Base):
         elif pending.track and pending.track.deezer_id:
             self._play_preview_fresh(pending.track.deezer_id)
 
+    def action_adjust(self, delta: int) -> None:
+        """←/→ — adjust a numeric setting (Découverte settings only)."""
+        if self._view.startswith("discovery_"):
+            self._discovery_adjust(delta)
+
+    def _cancel_quit(self) -> None:
+        """Dismiss the quit question and restore the main hints."""
+        self._quit_pending = False
+        self._set_help(HELP_MAIN)
+
     def _play_preview_fresh(self, deezer_id: int) -> None:
         """Fetch fresh preview URL from Deezer and play."""
         import threading  # noqa: PLC0415
@@ -895,14 +1016,27 @@ class MenuScreenCore(_Base):
                 pass
             self._preview_proc = None
 
+        if self._view.startswith("discovery_"):
+            self._discovery_back()
+            return
         if self._view == "main":
-            self.app.exit()
+            if self._quit_pending:
+                self._cancel_quit()
+            else:
+                self._quit_pending = True
+                self._set_prompt(QUIT_QUESTION, PROMPT_QUIT)
+            return
         elif self._view == "importing":
-            self._cancel_requested = True
-            self._import_queue = []
+            if self._import_cancel_pending:
+                self._resume_import()
+            else:
+                self._ask_import_cancel()
             return
         elif self._view == "identifying":
-            self._cancel_requested = True
+            if self._identify_cancel_pending:
+                self._resume_identify()
+            else:
+                self._ask_identify_cancel()
             return
         elif self._view in ("identify_album_pick", "identify_done", "identify_summary"):
             self._switch_view("main")

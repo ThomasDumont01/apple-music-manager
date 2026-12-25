@@ -6,9 +6,17 @@ from typing import TYPE_CHECKING
 
 from textual import work
 
-from music_manager.ui.render import render_sub_header
-from music_manager.ui.styles import CHECK
-from music_manager.ui.text import HELP_BACK
+from music_manager.ui.render import progress, stack, status, tool_header
+from music_manager.ui.text import (
+    ALBUM_COUNT,
+    COMPLETE_META,
+    COMPLETE_MISSING,
+    COMPLETE_PROGRESS_META,
+    COMPLETE_TITLE,
+    HELP_BACK,
+    HELP_WORKING,
+    plural,
+)
 
 if TYPE_CHECKING:
     from music_manager.ui.screens._protocol import MenuScreenProto
@@ -29,7 +37,6 @@ class CompleteMixin(_MixinBase):
             COMPLETE_BACK,
             COMPLETE_NO_IDENTIFIED,
             COMPLETE_NONE_FOUND,
-            COMPLETE_TITLE,
             HELP_COMPLETE,
         )
 
@@ -41,28 +48,18 @@ class CompleteMixin(_MixinBase):
         has_identified = any(e.get("deezer_id") for e in self._tracks_store.all().values())
         if not has_identified:
             self._view = "summary"
-            self._set_header(render_sub_header(COMPLETE_TITLE))
-            from rich.text import Text as RichText  # noqa: PLC0415
-
-            body = RichText()
-            body.append(f"\n  {CHECK}  ", style="green")
-            body.append(f"{COMPLETE_NO_IDENTIFIED}\n")
-            self._set_body(body)
-            self._set_help(HELP_BACK, with_newline=False)
+            self._set_header(lambda: tool_header(COMPLETE_TITLE))
+            self._set_body(lambda: status("skip", COMPLETE_NO_IDENTIFIED))
+            self._set_help(HELP_BACK)
             return
 
         albums = find_incomplete_albums(self._tracks_store, self._albums_store)
 
         if not albums:
             self._view = "summary"
-            self._set_header(render_sub_header(COMPLETE_TITLE))
-            from rich.text import Text as RichText  # noqa: PLC0415
-
-            body = RichText()
-            body.append(f"\n  {CHECK}  ", style="green")
-            body.append(f"{COMPLETE_NONE_FOUND}\n")
-            self._set_body(body)
-            self._set_help(HELP_BACK, with_newline=False)
+            self._set_header(lambda: tool_header(COMPLETE_TITLE))
+            self._set_body(lambda: status("success", COMPLETE_NONE_FOUND))
+            self._set_help(HELP_BACK)
             return
 
         self._complete_albums = albums
@@ -72,8 +69,11 @@ class CompleteMixin(_MixinBase):
         self._view = "completing"
 
         total_missing = sum(a["total"] - a["local"] for a in albums)
-        title = f"{COMPLETE_TITLE}  ({len(albums)} albums, {total_missing} pistes manquantes)"
-        self._set_header(render_sub_header(title))
+        meta = COMPLETE_META.format(
+            albums=plural(len(albums), ALBUM_COUNT),
+            missing=plural(total_missing, COMPLETE_MISSING),
+        )
+        self._set_header(lambda: tool_header(COMPLETE_TITLE, meta))
         self._refresh_complete_body()
         self._set_help(HELP_COMPLETE)
 
@@ -82,7 +82,7 @@ class CompleteMixin(_MixinBase):
         from music_manager.ui.render import render_complete_albums  # noqa: PLC0415
 
         self._set_body(
-            render_complete_albums(
+            lambda: render_complete_albums(
                 self._complete_albums,
                 self._complete_checks,
                 self._complete_cursor,
@@ -205,28 +205,15 @@ class CompleteMixin(_MixinBase):
         album_total: int,
     ) -> None:
         """Show progress during album completion."""
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.styles import BLUE  # noqa: PLC0415
-        from music_manager.ui.text import COMPLETE_TITLE  # noqa: PLC0415
-
-        pct = current / total if total else 0
-        bar_width = 30
-        filled = int(bar_width * pct)
-        bar = "█" * filled + "░" * (bar_width - filled)
-
         self._view = "completing_progress"
         self._set_header(
-            render_sub_header(
-                f"{COMPLETE_TITLE}  ({album_idx}/{album_total})",
+            lambda: tool_header(
+                COMPLETE_TITLE, COMPLETE_PROGRESS_META.format(idx=album_idx, total=album_total)
             )
         )
-        body = RichText()
-        body.append(f"\n  {album_title}  ", style="bold")
-        body.append(f"[{bar}]", style=f"bold {BLUE}")
-        body.append(f"  {current}/{total}", style="dim")
-        self._set_body(body)
-        self._set_help("")
+        self._complete_progress_body = progress(album_title, current, total)
+        self._set_body(self._complete_progress_body)
+        self._set_help(HELP_WORKING)
 
     def _complete_render_rate_limit(self, seconds: int, reason: str = "") -> None:
         """Show rate limit warning below progress bar."""
@@ -243,15 +230,15 @@ class CompleteMixin(_MixinBase):
             msg = RATE_LIMIT_REASON.format(reason=reason, wait=wait)
         else:
             msg = RATE_LIMIT_WAIT.format(wait=wait)
-        body = RichText()
-        body.append(f"\n  ⏳ {msg}", style="bold yellow")
-        self._set_body(body)
+        last = getattr(self, "_complete_progress_body", None)
+        self._set_body(
+            stack(last, RichText(), status("warning", msg)) if last else status("warning", msg)
+        )
 
     def _complete_done(self, imported: int, failed: int, duration_ms: int = 0) -> None:
         """Show completion summary."""
         from music_manager.core.logger import log_event  # noqa: PLC0415
         from music_manager.ui.render import render_complete_summary  # noqa: PLC0415
-        from music_manager.ui.text import COMPLETE_TITLE  # noqa: PLC0415
 
         log_event(
             "complete_done",
@@ -263,9 +250,9 @@ class CompleteMixin(_MixinBase):
         self._save_all()
         self._refresh_stats()
         self._view = "summary"
-        self._set_header(render_sub_header(COMPLETE_TITLE))
-        self._set_body(render_complete_summary(imported, failed))
-        self._set_help(HELP_BACK, with_newline=False)
+        self._set_header(lambda: tool_header(COMPLETE_TITLE))
+        self._set_body(lambda: render_complete_summary(imported, failed))
+        self._set_help(HELP_BACK)
 
     # ── Cookies prompt ────────────────────────────────────────────────────
 

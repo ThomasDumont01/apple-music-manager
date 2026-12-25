@@ -11,7 +11,9 @@ import glob
 import json
 import os
 import random
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -317,10 +319,22 @@ def search_by_isrc_detailed(isrc: str) -> tuple[list[dict], str]:
 def download_track(url: str, output_dir: str) -> tuple[str, int | None]:
     """Download a YouTube audio as M4A. Returns (filepath, duration).
 
-    Raises RuntimeError on failure.
+    yt-dlp writes into a private per-call directory (mkdtemp) so a worker
+    can never pick up another worker's file; the result is then moved to a
+    unique name in ``output_dir``. Raises RuntimeError (DownloadError) on
+    failure — never guesses a file.
     """
     os.makedirs(output_dir, exist_ok=True)
-    output_template = os.path.join(output_dir, "%(id)s.%(ext)s")
+    workdir = tempfile.mkdtemp(prefix="dl_", dir=output_dir)
+    try:
+        return _download_into(url, output_dir, workdir)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _download_into(url: str, output_dir: str, workdir: str) -> tuple[str, int | None]:
+    """Run yt-dlp into ``workdir``; move the audio to a unique name in output_dir."""
+    output_template = os.path.join(workdir, "%(id)s.%(ext)s")
     t0 = time.monotonic()
 
     cmd = [_executable()]
@@ -358,7 +372,7 @@ def download_track(url: str, output_dir: str) -> tuple[str, int | None]:
         )
     except subprocess.TimeoutExpired:
         duration_ms = int((time.monotonic() - t0) * 1000)
-        _cleanup_partial(output_dir)
+        _cleanup_partial(workdir)
         log_event(
             "youtube_download_failed",
             url=url,
@@ -370,7 +384,7 @@ def download_track(url: str, output_dir: str) -> tuple[str, int | None]:
 
     if result.returncode != 0:
         duration_ms = int((time.monotonic() - t0) * 1000)
-        _cleanup_partial(output_dir)
+        _cleanup_partial(workdir)
         stderr = result.stderr.strip()
         if _detect_tcc_blocked(stderr) and _use_cookies:
             _auto_disable_cookies()
@@ -387,19 +401,16 @@ def download_track(url: str, output_dir: str) -> tuple[str, int | None]:
         )
         raise DownloadError(f"yt-dlp error: {detail}", code) from None
 
-    filepath, duration = _parse_output(result.stdout)
-    if filepath and os.path.exists(filepath):
-        duration_ms = int((time.monotonic() - t0) * 1000)
-        filesize = os.path.getsize(filepath)
-        log_event("youtube_download", url=url, duration_ms=duration_ms, filesize=filesize)
-        return filepath, duration
-
-    filepath = _find_latest_m4a(output_dir)
+    printed_path, duration = _parse_output(result.stdout)
+    filepath = _own_download(printed_path, workdir)
     if filepath:
         duration_ms = int((time.monotonic() - t0) * 1000)
         filesize = os.path.getsize(filepath)
+        stem, ext = os.path.splitext(os.path.basename(filepath))
+        final_path = os.path.join(output_dir, f"{stem}-{os.path.basename(workdir)}{ext}")
+        os.replace(filepath, final_path)
         log_event("youtube_download", url=url, duration_ms=duration_ms, filesize=filesize)
-        return filepath, duration
+        return final_path, duration
 
     duration_ms = int((time.monotonic() - t0) * 1000)
     log_event(
@@ -748,11 +759,12 @@ def _cleanup_partial(output_dir: str) -> None:
             pass
 
 
-def _find_latest_m4a(output_dir: str) -> str:
-    """Find the most recent M4A file in directory."""
-    files = sorted(
-        glob.glob(os.path.join(output_dir, "*.m4a")),
-        key=os.path.getmtime,
-        reverse=True,
-    )
-    return files[0] if files else ""
+def _own_download(printed_path: str, workdir: str) -> str:
+    """Return our downloaded file: the printed path if inside ``workdir``,
+    else the single .m4a in ``workdir``; "" when absent or ambiguous."""
+    real_workdir = os.path.realpath(workdir)
+    if printed_path and os.path.isfile(printed_path):
+        if os.path.dirname(os.path.realpath(printed_path)) == real_workdir:
+            return printed_path
+    candidates = glob.glob(os.path.join(workdir, "*.m4a"))
+    return candidates[0] if len(candidates) == 1 else ""

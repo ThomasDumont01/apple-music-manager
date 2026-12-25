@@ -7,18 +7,25 @@ from textual.widgets import Input
 
 from music_manager.core.io import load_csv
 from music_manager.core.models import PendingTrack, Track
+from music_manager.options.candidates import pick_best_candidate
 from music_manager.ui.render import (
     render_batch_decision,
-    render_help,
     render_review_body,
     render_review_header,
+    status,
 )
 from music_manager.ui.text import (
+    DOWNLOAD_RUNNING,
     HELP_BACK,
     HELP_IMPORT,
+    HELP_NAV,
     HELP_REVIEW,
     HELP_REVIEW_BATCH,
     HELP_SEARCH_INPUT,
+    IMPORT_BATCH_LINE,
+    IMPORT_RUNNING,
+    RETRY_RUNNING,
+    REVIEW_NO_RESULT,
     REVIEW_OPTIONS,
 )
 
@@ -43,8 +50,8 @@ class ReviewMixin(_MixinBase):
         if len(pending) >= 3:
             self._view = "batch_decision"
             self._batch_cursor = 2  # default: one by one
-            self._set_header(render_review_header(len(pending)))
-            self._set_body(render_batch_decision(self._batch_cursor))
+            self._set_header(lambda: render_review_header(len(pending)))
+            self._set_body(lambda: render_batch_decision(self._batch_cursor))
             self._set_help(HELP_REVIEW_BATCH)
         else:
             self._start_review(pending)
@@ -85,7 +92,8 @@ class ReviewMixin(_MixinBase):
 
         for p in pending:
             if p.reason == "ambiguous" and p.candidates:
-                self._accepted.append((p, "candidate", p.candidates[0]))
+                best = pick_best_candidate(p.candidates, p.csv_title, p.csv_album)
+                self._accepted.append((p, "candidate", p.candidates[max(best, 0)]))
             elif p.reason in ("mismatch", "duration_suspect") and p.track:
                 self._accepted.append((p, "track" if p.reason == "mismatch" else "audio", p.track))
             elif p.reason == "youtube_failed" and p.track:
@@ -138,16 +146,18 @@ class ReviewMixin(_MixinBase):
         total = len(self._pending)
         idx = self._pending_idx + 1
 
-        self._set_header(render_review_header(total))
+        self._set_header(lambda: render_review_header(total))
         self._set_body(
-            render_review_body(pending, self._review_options, self._review_cursor, idx, total)
+            lambda: render_review_body(
+                pending, self._review_options, self._review_cursor, idx, total
+            )
         )
         # Show "p écouter" only if there are candidates/track to preview
         has_preview = pending.track or pending.candidates
         if has_preview:
             self._set_help(HELP_REVIEW)
         else:
-            self._set_help("↑↓  naviguer    ⏎  sélectionner")
+            self._set_help(HELP_NAV)
 
         self.focus()
 
@@ -163,7 +173,9 @@ class ReviewMixin(_MixinBase):
         total = len(self._pending)
         idx = self._pending_idx + 1
         self._set_body(
-            render_review_body(pending, self._review_options, self._review_cursor, idx, total),
+            lambda: render_review_body(
+                pending, self._review_options, self._review_cursor, idx, total
+            ),
         )
 
     def _review_select(self) -> None:
@@ -214,7 +226,7 @@ class ReviewMixin(_MixinBase):
             self._accepted.append((pending, "audio", None))
             self._advance_review()
         elif key == "retry" and pending.track:
-            self._set_body(render_help("  Réessai en cours...", with_newline=False))
+            self._set_body(lambda: status("busy", RETRY_RUNNING))
             self._retry_import(pending)
         elif key.startswith("candidate:"):
             cidx = int(key.split(":")[1])
@@ -395,20 +407,11 @@ class ReviewMixin(_MixinBase):
 
     def _review_ignore(self, pending: PendingTrack) -> None:
         """Ignore track permanently — save to preferences and advance."""
-        from music_manager.core.io import load_json, save_json  # noqa: PLC0415
+        from music_manager.core.config import add_ignored_track  # noqa: PLC0415
         from music_manager.core.logger import log_event  # noqa: PLC0415
 
         if self._paths:
-            prefs_path = self._paths.preferences_path
-            prefs = load_json(prefs_path)
-            raw = prefs.get("ignored_tracks")
-            ignored: list = raw if isinstance(raw, list) else []
-
-            key = f"{pending.csv_title.lower()}::{pending.csv_artist.lower()}"
-            if key not in ignored:
-                ignored.append(key)
-                prefs["ignored_tracks"] = ignored
-                save_json(prefs_path, prefs)
+            add_ignored_track(self._paths.preferences_path, pending.csv_title, pending.csv_artist)
 
         log_event("review_ignore", title=pending.csv_title, artist=pending.csv_artist)
         self._to_delete.append(pending)
@@ -455,8 +458,8 @@ class ReviewMixin(_MixinBase):
             self._view = "importing"
             self._batch_import_idx = 0
             self._batch_import_done = 0
-            self._set_header(render_review_header(len(self._accepted)))
-            self._set_help(HELP_IMPORT, with_newline=False)
+            self._set_header(lambda: render_review_header(len(self._accepted)))
+            self._set_help(HELP_IMPORT)
             self._execute_next_import()
         else:
             self._finish_import()
@@ -474,9 +477,11 @@ class ReviewMixin(_MixinBase):
         idx = self._batch_import_idx + 1
         total = len(self._accepted)
         self._set_body(
-            render_help(
-                f"  Import {idx}/{total} : {pending.csv_title} — {pending.csv_artist}...",
-                with_newline=False,
+            lambda: status(
+                "busy",
+                IMPORT_BATCH_LINE.format(
+                    idx=idx, total=total, title=pending.csv_title, artist=pending.csv_artist
+                ),
             )
         )
 
@@ -588,7 +593,7 @@ class ReviewMixin(_MixinBase):
         else:
             from music_manager.ui.text import SEARCH_ERROR_INVALID  # noqa: PLC0415
 
-            self._set_body(render_help(f"\n  {SEARCH_ERROR_INVALID}\n", with_newline=False))
+            self._set_body(lambda: status("error", SEARCH_ERROR_INVALID))
             # Input is still visible — clear it for retry
             input_widget = self.query_one("#menu-input", Input)
             input_widget.value = ""
@@ -596,7 +601,7 @@ class ReviewMixin(_MixinBase):
             return
 
         self._hide_search_input()
-        self._set_body(render_help("  Import en cours...", with_newline=False))
+        self._set_body(lambda: status("busy", IMPORT_RUNNING))
         self._fetch_deezer_and_import(url_type, deezer_id)
 
     @work(thread=True)
@@ -674,13 +679,7 @@ class ReviewMixin(_MixinBase):
 
     def _on_search_failed(self) -> None:
         """Deezer/YouTube search failed — show error, Enter/Esc returns to review."""
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.styles import WARN as _WARN  # noqa: PLC0415
-
-        body = RichText()
-        body.append(f"\n  {_WARN}  Aucun résultat trouvé.\n\n", style="yellow")
-        self._set_body(body)
+        self._set_body(lambda: status("warning", REVIEW_NO_RESULT))
         self._set_help(HELP_BACK)
         self._view = "search_failed"
 
@@ -695,7 +694,7 @@ class ReviewMixin(_MixinBase):
 
     def _process_youtube_url(self, url: str) -> None:
         """Download from YouTube URL and import."""
-        self._set_body(render_help("  Téléchargement en cours...", with_newline=False))
+        self._set_body(lambda: status("busy", DOWNLOAD_RUNNING))
         self._download_youtube_and_import(url)
 
     @work(thread=True)
@@ -756,7 +755,8 @@ class ReviewMixin(_MixinBase):
             tag_audio_file(dl_path, track, cover_path=cover_path)
 
             # Import into Apple Music
-            apple_id = import_file(dl_path)
+            known_ids = set(self._tracks_store.all()) if self._tracks_store else set()
+            apple_id = import_file(dl_path, exclude_ids=known_ids)
 
             # Update store
             track.apple_id = apple_id

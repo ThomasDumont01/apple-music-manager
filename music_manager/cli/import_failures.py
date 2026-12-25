@@ -13,7 +13,7 @@ import argparse
 import json
 import sys
 
-from music_manager.cli.failures import clear_failures, load_failures
+from music_manager.cli.failures import clear_failures, entry_timestamp, load_failures
 from music_manager.core.config import Paths, load_config
 
 # ── Entry point ──────────────────────────────────────────────────────────────
@@ -42,6 +42,6 @@ def main(args: list[str]) -> int:
         return 0
 
     entries = load_failures(paths.widget_failures_path)
-    entries.sort(key=lambda entry: float(entry.get("at") or 0), reverse=True)
+    entries.sort(key=entry_timestamp, reverse=True)
     sys.stdout.write(json.dumps({"entries": entries}, ensure_ascii=False))
     return 0

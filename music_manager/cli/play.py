@@ -45,9 +45,9 @@ def main(args: list[str]) -> int:
         sys.stdout.write(json.dumps({"error": "invalid_apple_id"}))
         return 0
 
-    # Lancement totalement silencieux : `open -gj` démarre Music caché,
-    # puis on joue la track via AppleScript SANS `activate` (pas de
-    # fenêtre qui apparaît). Voir play_playlist.py pour les détails.
+    # Fully silent launch: `open -gj` starts Music hidden, then the track
+    # is played via AppleScript WITHOUT `activate` (no window pops up).
+    # See play_playlist.py for details.
     was_running = _music_was_running()
     subprocess.run(  # noqa: S603, S607
         ["open", "-gj", _MUSIC_APP],
@@ -58,9 +58,9 @@ def main(args: list[str]) -> int:
     if not was_running:
         time.sleep(_BOOT_DELAY)
 
-    # Boucle de robustesse : Music peut prendre un peu de temps à
-    # initialiser sa bibliothèque après un lancement à froid. On attend
-    # que la track soit accessible (max ~3s) avant de jouer.
+    # Robustness loop: after a cold start Music may need a moment to
+    # load its library. Wait until the track is reachable (max ~3s)
+    # before playing.
     script = (
         'tell application "Music"\n'
         "    set retries to 0\n"

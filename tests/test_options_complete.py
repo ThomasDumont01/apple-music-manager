@@ -3,6 +3,8 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from music_manager.core.config import Paths
 from music_manager.core.models import PendingTrack
 from music_manager.options.complete_albums import complete_album, find_incomplete_albums
@@ -11,6 +13,14 @@ from music_manager.services.albums import Albums
 from music_manager.services.tracks import Tracks
 
 _PATCH = "music_manager.options.complete_albums"
+
+
+@pytest.fixture(autouse=True)
+def _no_prefetch():
+    """find_incomplete_albums' parallel prefetch is covered by resolver tests."""
+    with patch(f"{_PATCH}.prefetch_albums") as mock_prefetch:
+        yield mock_prefetch
+
 
 _ALBUM_DATA = {
     "title": "Album",
@@ -365,3 +375,29 @@ def test_complete_mixed_results(mock_tl, mock_album, mock_pipeline, tmp_path: Pa
 
     assert result.tracks_imported == 2
     assert len(result.pending) == 1
+
+
+# ── find_incomplete_albums: parallel prefetch ────────────────────────────────
+
+
+def test_find_incomplete_albums_prefetches_only_uncached(tmp_path) -> None:
+    """Uncached albums are fetched in one parallel batch before the scan."""
+    from music_manager.options.complete_albums import find_incomplete_albums  # noqa: PLC0415
+    from music_manager.services.albums import Albums  # noqa: PLC0415
+    from music_manager.services.tracks import Tracks  # noqa: PLC0415
+
+    tracks = Tracks(str(tmp_path / "t.json"))
+    tracks.add("A1", {"title": "S1", "artist": "B", "deezer_id": 1, "album_id": 10})
+    tracks.add("A2", {"title": "S2", "artist": "B", "deezer_id": 2, "album_id": 20})
+    tracks.add(
+        "A3", {"title": "S3", "artist": "B", "deezer_id": 3, "album_id": 30, "status": "failed"}
+    )
+    albums = Albums(str(tmp_path / "a.json"))
+    albums.put(10, {"id": 10, "title": "Cached", "total_tracks": 1, "_tracklist": []})
+
+    with (
+        patch(f"{_PATCH}.prefetch_albums") as mock_prefetch,
+        patch(f"{_PATCH}.fetch_album_with_cover", return_value={}),
+    ):
+        assert find_incomplete_albums(tracks, albums) == []
+    mock_prefetch.assert_called_once_with([20], albums, on_progress=None)

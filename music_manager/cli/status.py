@@ -18,7 +18,7 @@ def main(_args: list[str]) -> int:
     data_root = str(config.get("data_root") or "")
     paths = Paths(data_root)
 
-    payload = read_status(paths.widget_status_path)
+    payload = with_liveness(read_status(paths.widget_status_path), paths.widget_lock_path)
     sys.stdout.write(json.dumps(payload, ensure_ascii=False))
     return 0
 
@@ -36,3 +36,19 @@ def read_status(path: str) -> dict:
     except (OSError, json.JSONDecodeError):
         pass
     return {"status": "idle"}
+
+
+def with_liveness(payload: dict, widget_lock_path: str) -> dict:
+    """Downgrade a "running"/"starting" status to "crashed" if no worker holds the lock.
+
+    A worker killed hard (SIGKILL, power loss) never writes its final status;
+    the kernel lock it held is gone, so its "running" is a lie the widget
+    would otherwise poll forever.
+    """
+    if payload.get("status") not in ("running", "starting"):
+        return payload
+    from music_manager.cli.lock import is_locked  # noqa: PLC0415
+
+    if is_locked(widget_lock_path):
+        return payload
+    return {**payload, "status": "crashed", "previous_status": payload.get("status")}

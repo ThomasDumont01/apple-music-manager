@@ -4,11 +4,7 @@ import subprocess
 
 from rich.text import Text
 from textual import work
-from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
-from textual.screen import Screen
-from textual.widgets import Static
 
 from music_manager.core.checks import (
     check_apple_music,
@@ -16,9 +12,12 @@ from music_manager.core.checks import (
     check_dependencies,
 )
 from music_manager.services.health import check_deezer, check_itunes, check_youtube
-from music_manager.ui.styles import BLUE, CHECK, CROSS, WARN
+from music_manager.ui.render import detail, header, stack, status
+from music_manager.ui.screens._base import BaseScreen
+from music_manager.ui.styles import S_TITLE
 from music_manager.ui.text import (
     CHECKS_APPLE_LABEL,
+    CHECKS_BREW_FAILED,
     CHECKS_BREW_INSTALL,
     CHECKS_BREW_PROMPT,
     CHECKS_DEEZER_LABEL,
@@ -26,22 +25,34 @@ from music_manager.ui.text import (
     CHECKS_ERROR_APPLE,
     CHECKS_ERROR_NO_BREW,
     CHECKS_ITUNES_LABEL,
+    CHECKS_MISSING,
     CHECKS_TITLE,
+    CHECKS_UNAVAILABLE,
+    CHECKS_UPDATE,
+    CHECKS_UPDATE_AVAILABLE,
+    CHECKS_UPDATE_DOWNLOADED,
+    CHECKS_UPDATE_FAILED,
+    CHECKS_UPDATE_INSTRUCTIONS,
     CHECKS_YOUTUBE_LABEL,
     HELP_CHECKS,
     HELP_CHECKS_BREW,
+    HELP_CHECKS_CLOSE,
+    HELP_CHECKS_DOWNLOADING,
     HELP_CHECKS_ERROR,
+    HELP_CHECKS_UPDATE,
+    HELP_WORKING,
 )
+
+# ── Constants ───────────────────────────────────────────────────────────────
+
+AUTO_CONTINUE_DELAY = 0.4
+"""Seconds before moving on automatically when every check passed."""
 
 # ── Screen ──────────────────────────────────────────────────────────────────
 
 
-class ChecksScreen(Screen):
+class ChecksScreen(BaseScreen):
     """Display startup checks one by one."""
-
-    DEFAULT_CSS = """
-    ChecksScreen { layout: vertical; overflow-y: auto; }
-    """
 
     BINDINGS = [
         Binding("enter", "continue", "Continue", show=False),
@@ -52,64 +63,39 @@ class ChecksScreen(Screen):
         super().__init__()
         self._first_launch = first_launch
         self._lines: list[Text] = []
-        self._state = "running"  # running, done, brew_prompt, error, update_prompt
+        self._state = "running"  # running, done, continuing, brew_prompt, error, update_prompt
         self._update_dmg_url = ""
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="menu-content"):
-            yield Static("", id="menu-header")
-            yield Static("", id="menu-body")
-            yield Static("", id="menu-help")
+        self._has_warnings = False
 
     def on_mount(self) -> None:
         """Start checks in background."""
-        self._set_header(Text(CHECKS_TITLE, style=f"bold {BLUE}"))
-        self._set_help("")
+        super().on_mount()
+        self._set_header(lambda: header(CHECKS_TITLE))
+        self._set_help(HELP_WORKING)
         self._run_checks()
 
-    # ── Widget updaters ────────────────────────────────────────────────────
-
-    def _set_header(self, content) -> None:
-        self.query_one("#menu-header", Static).update(content)
-
-    def _set_body(self, content) -> None:
-        self.query_one("#menu-body", Static).update(content)
-
-    def _set_help(self, text: str) -> None:
-        from music_manager.ui.render import render_help  # noqa: PLC0415
-
-        self.query_one("#menu-help", Static).update(render_help(text, with_newline=False))
-
     def _refresh_body(self) -> None:
-        body = Text()
-        for line in self._lines:
-            body.append_text(line)
-            body.append("\n")
-        self._set_body(body)
+        self._set_body(lambda: stack(*self._lines))
 
     def _add_ok(self, label: str) -> None:
-        line = Text()
-        line.append(f"  {CHECK}  ", style="green")
-        line.append(label)
-        self._lines.append(line)
+        self._lines.append(status("success", label))
         self._refresh_body()
 
-    def _add_warn(self, label: str, detail: str = "") -> None:
-        line = Text()
-        line.append(f"  {WARN}  ", style="yellow")
-        line.append(label)
-        if detail:
-            line.append(f"  ({detail})", style="dim")
-        self._lines.append(line)
+    def _add_warn(self, label: str, detail_text: str = "") -> None:
+        self._has_warnings = True
+        self._lines.append(status("warning", label, detail_text))
         self._refresh_body()
 
-    def _add_fail(self, label: str, detail: str = "") -> None:
-        line = Text()
-        line.append(f"  {CROSS}  ", style="red")
-        line.append(label)
-        if detail:
-            line.append(f"  ({detail})", style="dim")
-        self._lines.append(line)
+    def _add_fail(self, label: str, detail_text: str = "") -> None:
+        self._lines.append(status("error", label, detail_text))
+        self._refresh_body()
+
+    def _add_message(self, lines: tuple[str, ...], tone: str) -> None:
+        """Blank line + first line in tone, following lines as details."""
+        self._lines.append(Text())
+        first, *rest = lines
+        self._lines.append(status(tone, first))
+        self._lines.extend(detail(line) for line in rest)
         self._refresh_body()
 
     # ── Checks worker ──────────────────────────────────────────────────────
@@ -145,19 +131,19 @@ class ChecksScreen(Screen):
             if deezer_ok:
                 self.app.call_from_thread(self._add_ok, CHECKS_DEEZER_LABEL)
             else:
-                self.app.call_from_thread(self._add_warn, CHECKS_DEEZER_LABEL, "indisponible")
+                self.app.call_from_thread(self._add_warn, CHECKS_DEEZER_LABEL, CHECKS_UNAVAILABLE)
 
             youtube_ok = f_youtube.result()
             if youtube_ok:
                 self.app.call_from_thread(self._add_ok, CHECKS_YOUTUBE_LABEL)
             else:
-                self.app.call_from_thread(self._add_warn, CHECKS_YOUTUBE_LABEL, "indisponible")
+                self.app.call_from_thread(self._add_warn, CHECKS_YOUTUBE_LABEL, CHECKS_UNAVAILABLE)
 
             itunes_ok = f_itunes.result()
             if itunes_ok:
                 self.app.call_from_thread(self._add_ok, CHECKS_ITUNES_LABEL)
             else:
-                self.app.call_from_thread(self._add_warn, CHECKS_ITUNES_LABEL, "indisponible")
+                self.app.call_from_thread(self._add_warn, CHECKS_ITUNES_LABEL, CHECKS_UNAVAILABLE)
 
             has_update, latest, dmg_url = f_update.result()
 
@@ -173,52 +159,47 @@ class ChecksScreen(Screen):
     def _on_deps_missing(self, missing: list[str]) -> None:
         """Handle missing dependencies."""
         for dep in missing:
-            self._add_fail(dep, "manquant")
+            self._add_fail(dep, CHECKS_MISSING)
 
         if check_brew():
             self._state = "brew_prompt"
             self._missing_deps = missing
-            line = Text()
-            line.append(f"\n  {CHECKS_BREW_PROMPT}", style=f"bold {BLUE}")
-            self._lines.append(line)
+            self._lines.append(Text())
+            self._lines.append(Text("  " + CHECKS_BREW_PROMPT, style=S_TITLE))
             self._refresh_body()
             self._set_help(HELP_CHECKS_BREW)
         else:
             self._state = "error"
-            line = Text()
-            line.append(f"\n  {CHECKS_ERROR_NO_BREW}", style="red")
-            self._lines.append(line)
-            self._refresh_body()
+            self._add_message(CHECKS_ERROR_NO_BREW, "error")
             self._set_help(HELP_CHECKS_ERROR)
 
     def _on_apple_fail(self) -> None:
         """Apple Music not responding."""
         self._add_fail(CHECKS_APPLE_LABEL)
         self._state = "error"
-        line = Text()
-        line.append(f"\n  {CHECKS_ERROR_APPLE}", style="red")
-        self._lines.append(line)
-        self._refresh_body()
+        self._add_message(CHECKS_ERROR_APPLE, "error")
         self._set_help(HELP_CHECKS_ERROR)
 
     def _on_checks_done(self) -> None:
-        """All checks passed."""
+        """All checks passed: continue automatically unless something needs reading."""
         self._state = "done"
         self._set_help(HELP_CHECKS)
+        if not self._has_warnings:
+            self.set_timer(AUTO_CONTINUE_DELAY, self.action_continue)
 
     def _on_update_available(self, version: str, dmg_url: str) -> None:
         """Update available — prompt user to download."""
         self._update_dmg_url = dmg_url
         self._state = "update_prompt"
-        self._add_warn("Mise à jour", f"v{version} disponible")
-        self._set_help("⏎  télécharger la mise à jour    esc  ignorer")
+        self._add_warn(CHECKS_UPDATE, CHECKS_UPDATE_AVAILABLE.format(version=version))
+        self._set_help(HELP_CHECKS_UPDATE)
 
     @work(thread=True)
     def _download_update(self) -> None:
         """Download and open DMG in background."""
         from music_manager.services.version import download_and_install  # noqa: PLC0415
 
-        self.app.call_from_thread(self._set_help, "  téléchargement en cours...")
+        self.app.call_from_thread(self._set_help, HELP_CHECKS_DOWNLOADING)
         success = download_and_install(self._update_dmg_url)
         if success:
             self.app.call_from_thread(self._on_update_downloaded)
@@ -227,22 +208,16 @@ class ChecksScreen(Screen):
 
     def _on_update_downloaded(self) -> None:
         """DMG downloaded and opened — tell user to install."""
-        self._add_ok("Mise à jour téléchargée")
-        line = Text()
-        line.append(
-            "\n  L'installeur s'est ouvert."
-            "\n  Double-cliquez sur « Installer Music Manager » pour mettre à jour."
-            "\n  L'app va se fermer.",
-            style="dim",
-        )
-        self._lines.append(line)
+        self._add_ok(CHECKS_UPDATE_DOWNLOADED)
+        self._lines.append(Text())
+        self._lines.extend(detail(line) for line in CHECKS_UPDATE_INSTRUCTIONS)
         self._refresh_body()
         self._state = "update_done"
-        self._set_help("⏎  fermer l'app")
+        self._set_help(HELP_CHECKS_CLOSE)
 
     def _on_update_failed(self) -> None:
         """Update download failed — continue normally."""
-        self._add_warn("Mise à jour", "échec du téléchargement")
+        self._add_warn(CHECKS_UPDATE, CHECKS_UPDATE_FAILED)
         self._state = "done"
         self._set_help(HELP_CHECKS)
 
@@ -251,6 +226,9 @@ class ChecksScreen(Screen):
     def action_continue(self) -> None:
         """Enter key."""
         if self._state == "done":
+            # Enter during the auto-continue delay + the timer must not
+            # push the next screen twice.
+            self._state = "continuing"
             self.app.on_checks_done(self._first_launch)  # type: ignore[attr-defined]
         elif self._state == "brew_prompt":
             self._brew_install()
@@ -272,10 +250,8 @@ class ChecksScreen(Screen):
     @work(thread=True)
     def _brew_install(self) -> None:
         """Install missing deps via brew."""
-        self.app.call_from_thread(self._set_help, "")
-        line = Text()
-        line.append(f"  {CHECKS_BREW_INSTALL}", style="dim")
-        self._lines.append(line)
+        self.app.call_from_thread(self._set_help, HELP_WORKING)
+        self._lines.append(status("busy", CHECKS_BREW_INSTALL))
         self.app.call_from_thread(self._refresh_body)
 
         try:
@@ -312,19 +288,19 @@ class ChecksScreen(Screen):
             if deezer_ok:
                 self.app.call_from_thread(self._add_ok, CHECKS_DEEZER_LABEL)
             else:
-                self.app.call_from_thread(self._add_warn, CHECKS_DEEZER_LABEL, "indisponible")
+                self.app.call_from_thread(self._add_warn, CHECKS_DEEZER_LABEL, CHECKS_UNAVAILABLE)
 
             youtube_ok = f_youtube.result()
             if youtube_ok:
                 self.app.call_from_thread(self._add_ok, CHECKS_YOUTUBE_LABEL)
             else:
-                self.app.call_from_thread(self._add_warn, CHECKS_YOUTUBE_LABEL, "indisponible")
+                self.app.call_from_thread(self._add_warn, CHECKS_YOUTUBE_LABEL, CHECKS_UNAVAILABLE)
 
             itunes_ok = f_itunes.result()
             if itunes_ok:
                 self.app.call_from_thread(self._add_ok, CHECKS_ITUNES_LABEL)
             else:
-                self.app.call_from_thread(self._add_warn, CHECKS_ITUNES_LABEL, "indisponible")
+                self.app.call_from_thread(self._add_warn, CHECKS_ITUNES_LABEL, CHECKS_UNAVAILABLE)
 
         self.app.deezer_ok = deezer_ok  # type: ignore[attr-defined]
         self.app.youtube_ok = youtube_ok  # type: ignore[attr-defined]
@@ -333,8 +309,5 @@ class ChecksScreen(Screen):
     def _on_brew_fail(self) -> None:
         """Brew install failed."""
         self._state = "error"
-        line = Text()
-        line.append("\n  Installation échouée.", style="red")
-        self._lines.append(line)
-        self._refresh_body()
+        self._add_message((CHECKS_BREW_FAILED,), "error")
         self._set_help(HELP_CHECKS_ERROR)

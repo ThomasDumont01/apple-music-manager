@@ -79,8 +79,11 @@ def test_quota_error_is_not_cached(payload: dict) -> None:
 def test_quota_error_feeds_the_circuit_breaker() -> None:
     """Quota errors used to reset the counter, so the breaker never fired."""
     payload = {"error": {"code": 4, "message": "Quota limit exceeded"}}
+    # Retry backoff + rate limiter both wait on real time: with sleep mocked,
+    # a limiter window filled by earlier tests spun until it expired.
     with (
         patch(f"{_PATCH}.time.sleep"),
+        patch.object(resolver._DEEZER_LIMITER, "acquire"),
         patch(f"{_PATCH}._SESSION.get", return_value=_response(payload)),
     ):
         for index in range(resolver._CIRCUIT_BREAKER_THRESHOLD):

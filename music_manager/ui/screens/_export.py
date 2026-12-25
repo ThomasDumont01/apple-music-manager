@@ -4,9 +4,15 @@ from typing import TYPE_CHECKING
 
 from textual import work
 
-from music_manager.ui.render import render_sub_header
-from music_manager.ui.styles import CHECK
-from music_manager.ui.text import HELP_BACK
+from music_manager.ui.render import detail, stack, status, tool_header
+from music_manager.ui.text import (
+    EXPORT_DONE,
+    EXPORT_NONE,
+    EXPORT_PLAYLISTS,
+    HELP_BACK,
+    plural,
+    track_count,
+)
 
 if TYPE_CHECKING:
     from music_manager.ui.screens._protocol import MenuScreenProto
@@ -36,14 +42,9 @@ class ExportMixin(_MixinBase):
 
         if not playlists:
             self._view = "summary"
-            self._set_header(render_sub_header(EXPORT_TITLE))
-            from rich.text import Text as RichText  # noqa: PLC0415
-
-            body = RichText()
-            body.append(f"\n  {CHECK}  ", style="green")
-            body.append(f"{EXPORT_NO_PLAYLISTS}\n")
-            self._set_body(body)
-            self._set_help(HELP_BACK, with_newline=False)
+            self._set_header(lambda: tool_header(EXPORT_TITLE))
+            self._set_body(lambda: status("skip", EXPORT_NO_PLAYLISTS))
+            self._set_help(HELP_BACK)
             return
 
         self._export_playlists = playlists
@@ -52,7 +53,7 @@ class ExportMixin(_MixinBase):
         self._export_actions = [EXPORT_APPLY, EXPORT_BACK]
         self._view = "exporting"
 
-        self._set_header(render_sub_header(EXPORT_TITLE))
+        self._set_header(lambda: tool_header(EXPORT_TITLE))
         self._refresh_export_body()
         self._set_help(HELP_EXPORT)
 
@@ -65,7 +66,7 @@ class ExportMixin(_MixinBase):
             for name, count in self._export_playlists
         ]
         self._set_body(
-            render_complete_albums(
+            lambda: render_complete_albums(
                 items,
                 self._export_checks,
                 self._export_cursor,
@@ -104,6 +105,7 @@ class ExportMixin(_MixinBase):
 
         total_exported = 0
         total_playlists = 0
+        written_paths: list[str] = []
 
         for name, _ in playlists:
             try:
@@ -135,33 +137,41 @@ class ExportMixin(_MixinBase):
                     safe_name = name.replace("/", "_").replace(":", "_")
                     os.makedirs(self._paths.playlists_dir, exist_ok=True)
                     filepath = os.path.join(self._paths.playlists_dir, f"{safe_name}.csv")
-                    count = export_playlist(tracks, filepath)
+                    count, written = export_playlist(tracks, filepath)
                     total_exported += count
                     total_playlists += 1
-                    log_event("export_playlist", name=name, tracks=count, path=filepath)
+                    written_paths.append(written)
+                    log_event("export_playlist", name=name, tracks=count, path=written)
             except Exception as exc:  # noqa: BLE001
                 from music_manager.core.logger import log_worker_error  # noqa: PLC0415
 
                 log_worker_error(exc)
 
-        self.app.call_from_thread(self._export_done, total_playlists, total_exported)
+        self.app.call_from_thread(
+            self._export_done, total_playlists, total_exported, written_paths
+        )
 
-    def _export_done(self, playlists: int, tracks: int) -> None:
-        """Show export summary."""
+    def _export_done(self, playlists: int, tracks: int, paths: list[str]) -> None:
+        """Show export summary + where each file was written."""
         from music_manager.core.logger import log_event  # noqa: PLC0415
         from music_manager.ui.text import EXPORT_TITLE  # noqa: PLC0415
 
         log_event("export_done", playlists=playlists, tracks=tracks)
         self._view = "summary"
-        self._set_header(render_sub_header(EXPORT_TITLE))
-
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        body = RichText()
+        self._set_header(lambda: tool_header(EXPORT_TITLE))
         if playlists:
-            body.append(f"\n  {CHECK}  ", style="green")
-            body.append(f"{playlists} playlist(s) exportée(s), {tracks} pistes\n")
+            self._set_body(
+                lambda: stack(
+                    status(
+                        "success",
+                        EXPORT_DONE.format(
+                            playlists=plural(playlists, EXPORT_PLAYLISTS),
+                            tracks=track_count(tracks),
+                        ),
+                    ),
+                    *(detail(path) for path in paths),
+                )
+            )
         else:
-            body.append(f"\n  {CHECK}  Aucune playlist exportée\n", style="green")
-        self._set_body(body)
-        self._set_help(HELP_BACK, with_newline=False)
+            self._set_body(lambda: status("skip", EXPORT_NONE))
+        self._set_help(HELP_BACK)

@@ -11,6 +11,7 @@ can be replayed on demand.
 """
 
 import json
+import math
 import os
 import time
 
@@ -69,7 +70,7 @@ def record_failures(path: str, failures: list[dict]) -> None:
             "at": now if recorded_at is None else recorded_at,
         }
 
-    entries = sorted(by_isrc.values(), key=lambda entry: float(entry.get("at") or 0))
+    entries = sorted(by_isrc.values(), key=entry_timestamp)
     _write(path, entries[-_MAX_ENTRIES:])
 
 
@@ -87,6 +88,15 @@ def clear_failures(path: str, isrcs: list[str] | None = None) -> None:
         if str(entry.get("isrc") or "").upper() not in targets
     ]
     _write(path, kept)
+
+
+def entry_timestamp(entry: dict) -> float:
+    """``entry["at"]`` as epoch seconds; 0.0 when missing or garbage ("abc", NaN)."""
+    try:
+        value = float(entry.get("at") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if math.isfinite(value) else 0.0
 
 
 def recent_permanent_failures(

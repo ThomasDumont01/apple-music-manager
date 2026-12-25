@@ -3,7 +3,7 @@
 import json
 import os
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -45,13 +45,17 @@ def test_auto_sync_removes_orphan_tracks(tmp_path: Path) -> None:
     tracks.add("ORPHAN", {"title": "Gone", "isrc": "X", "status": "done"})
     albums = Albums(str(tmp_path / "a.json"))
     apple = MagicMock(spec=Apple)
-    apple.get_all.return_value = {}  # empty library
+    # Non-empty library: an EMPTY scan is now treated as broken (mass-delete
+    # guard, see test_pipeline_sync) and removes nothing.
+    apple.get_all.return_value = {
+        "KEPT": LibraryEntry(apple_id="KEPT", title="Kept", artist="Art", album="Al"),
+    }
 
     app = MusicApp(tracks_store=tracks, albums_store=albums, apple=apple)
     app._auto_sync(apple, tracks)
 
     assert tracks.get_by_apple_id("ORPHAN") is None
-    assert len(tracks.all()) == 0
+    assert list(tracks.all()) == ["KEPT"]
 
 
 def test_auto_sync_preserves_enriched_entries(tmp_path: Path) -> None:
@@ -205,7 +209,9 @@ def test_auto_sync_propagates_usage_stats(tmp_path: Path) -> None:
         ),
     }
 
-    app._auto_sync(apple, tracks)
+    # The scan read the likes successfully (favorites known).
+    with patch("music_manager.services.apple.last_scan_favorites", return_value={"A1"}):
+        app._auto_sync(apple, tracks)
 
     entry = tracks.all()["A1"]
     assert entry["loved"] is True
@@ -275,4 +281,49 @@ def test_acquire_ui_lock_noop_when_no_paths() -> None:
     """No data root configured yet → silently skip (don't crash the UI)."""
     app = MusicApp.__new__(MusicApp)
     app.paths = None
-    app._acquire_ui_lock()  # must not raise
+    app.lock_refusal = ""
+    assert app._acquire_ui_lock() is True  # no root yet → the UI may start
+    assert app.lock_refusal == ""
+
+
+# ── Lock refusal + scan failure ─────────────────────────────────────────────
+
+
+def test_ui_refuses_while_widget_lock_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from music_manager.cli.lock import acquire_lock, is_locked  # noqa: PLC0415
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    monkeypatch.setattr("music_manager.core.config.CONFIG_DIR", str(config_dir))
+    data_root = tmp_path / "music"
+    data_root.mkdir()
+    paths = Paths(str(data_root))
+    assert acquire_lock(paths.widget_lock_path)
+    try:
+        app = MusicApp.__new__(MusicApp)
+        app.paths = paths
+        app.lock_refusal = ""
+        assert app._acquire_ui_lock() is False
+        assert app.lock_refusal == "widget_busy"
+        assert not is_locked(paths.ui_lock_path)  # UI lock given back
+    finally:
+        release_lock(paths.widget_lock_path)
+
+
+def test_scan_runtime_error_skips_sync_instead_of_crashing(tmp_path: Path) -> None:
+    tracks = Tracks(str(tmp_path / "t.json"))
+    tracks.add("AP1", {"title": "Song", "artist": "Art"})
+    apple = MagicMock(spec=Apple)
+    apple.scan.side_effect = RuntimeError("Failed to initialize ITLibrary")
+    app = MusicApp(tracks_store=tracks, albums_store=None, apple=apple)
+    pushed: list[tuple] = []
+    app._push_menu = lambda *args: pushed.append(args)  # type: ignore[method-assign]
+
+    app._launch_menu_with_background_scan()
+
+    assert app.scan_failed is True
+    apple.get_all.assert_not_called()
+    assert tracks.get_by_apple_id("AP1") is not None  # store untouched
+    assert pushed == [(1, 0, 0)]

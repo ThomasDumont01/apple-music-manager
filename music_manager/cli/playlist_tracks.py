@@ -25,11 +25,10 @@ Invalid id (non-numeric) → exit code 2.
 
 import argparse
 import json
-import os
 import sys
 
-from music_manager.core.config import Paths, load_config
-from music_manager.core.io import load_json
+from music_manager.cli._common import load_isrc_index
+from music_manager.core.config import load_config
 from music_manager.services.apple import apple_ids_exist
 from music_manager.services.resolver import configure, fetch_playlist_preview
 
@@ -62,9 +61,9 @@ def main(args: list[str]) -> int:
         return 1
 
     library_index = _load_library_index()
-    # Pré-collecte les apple_id candidats (ceux que tracks.json prétend avoir
-    # importés et qui apparaissent dans la playlist) pour éviter de scanner
-    # toute la lib Apple Music. On vérifie ensuite lesquels existent encore.
+    # Pre-collect candidate apple_ids (those tracks.json claims to have
+    # imported and that appear in the playlist) to avoid scanning the whole
+    # Apple Music library, then check which ones still exist.
     tracks_list = payload.get("tracks", [])
     candidate_ids = [
         library_index[track.get("isrc", "")]
@@ -88,21 +87,4 @@ def main(args: list[str]) -> int:
 
 def _load_library_index() -> dict[str, str]:
     """Map known ISRC (upper) → apple_id, read from tracks.json."""
-    config = load_config()
-    data_root = str(config.get("data_root") or "")
-    if not data_root or not os.path.isdir(data_root):
-        return {}
-    paths = Paths(data_root)
-    if not os.path.isfile(paths.tracks_path):
-        return {}
-    data = load_json(paths.tracks_path)
-    index: dict[str, str] = {}
-    for apple_id, entry in data.items():
-        if not isinstance(entry, dict):
-            continue
-        isrc = str(entry.get("isrc") or "").strip().upper()
-        if not isrc:
-            continue
-        stored_apple_id = str(entry.get("apple_id") or apple_id or "").strip()
-        index[isrc] = stored_apple_id
-    return index
+    return load_isrc_index(load_config())

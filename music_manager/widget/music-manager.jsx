@@ -1,7 +1,8 @@
 // music-manager.jsx — widget Übersicht pour Music Manager
 //
 // Recherche Deezer (morceaux et playlists), aperçu et import, dépôt de CSV
-// Exportify, suivi d'import en direct et lecture Apple Music.
+// Exportify, suivi d'import en direct, playlist « Découverte » et lecture
+// Apple Music.
 //
 // Prérequis : l'app installée via le DMG (binaire ~/.local/bin/music-manager).
 // Installation : déposer ce fichier dans
@@ -20,10 +21,84 @@ const MM_RUN =
   `MM="$HOME/.local/bin/music-manager"; ` +
   `[ -x "$MM" ] || MM=music-manager; "$MM"`
 
-const ACCENT = "#007aff"
-const ACCENT_AMBER = "#e8852f"
-const SUCCESS = "#34c759"
-const DANGER = "#ff3b30"
+// ── Design tokens ──────────────────────────────────────────────────────────
+// Mêmes valeurs que l'app terminal (ui/styles.py) : sombre par défaut, un
+// seul accent (#0178D4), couleurs d'état réservées aux états. Le mode clair
+// suit le réglage macOS via prefers-color-scheme.
+const TOKENS_DARK = `
+  --mm-bg: rgba(22, 27, 34, 0.88);
+  --mm-bg-solid: rgba(22, 27, 34, 0.98);
+  --mm-bg-fade-0: rgba(22, 27, 34, 0);
+  --mm-bg-fade-1: rgba(22, 27, 34, 0.92);
+  --mm-surface: rgba(240, 246, 252, 0.05);
+  --mm-surface-2: rgba(22, 27, 34, 0.94);
+  --mm-border: #30363D;
+  --mm-divider: rgba(240, 246, 252, 0.06);
+  --mm-highlight: rgba(240, 246, 252, 0.04);
+  --mm-text: #E6EDF3;
+  --mm-text-2: #AEB8C2;
+  --mm-muted: #7D8590;
+  --mm-accent: #0178D4;
+  --mm-accent-hover: #0167B8;
+  --mm-accent-soft: rgba(1, 120, 212, 0.18);
+  --mm-accent-faint: rgba(1, 120, 212, 0.08);
+  --mm-accent-ring: rgba(1, 120, 212, 0.45);
+  --mm-on-accent: #FFFFFF;
+  --mm-success: #3FB950;
+  --mm-success-soft: rgba(63, 185, 80, 0.16);
+  --mm-success-strong: rgba(63, 185, 80, 0.28);
+  --mm-warning: #D29922;
+  --mm-warning-soft: rgba(210, 153, 34, 0.14);
+  --mm-error: #F85149;
+  --mm-error-soft: rgba(248, 81, 73, 0.12);
+  --mm-error-strong: rgba(248, 81, 73, 0.22);
+  --mm-error-border: rgba(248, 81, 73, 0.32);
+  --mm-fill: rgba(240, 246, 252, 0.06);
+  --mm-fill-2: rgba(240, 246, 252, 0.10);
+  --mm-fill-3: rgba(240, 246, 252, 0.16);
+  --mm-scrim: rgba(1, 4, 9, 0.55);
+  --mm-scrim-strong: rgba(1, 4, 9, 0.8);
+  --mm-shadow: rgba(1, 4, 9, 0.45);
+  --mm-shadow-soft: rgba(1, 4, 9, 0.2);
+`
+const TOKENS_LIGHT = `
+  --mm-bg: rgba(246, 248, 250, 0.86);
+  --mm-bg-solid: rgba(246, 248, 250, 0.98);
+  --mm-bg-fade-0: rgba(246, 248, 250, 0);
+  --mm-bg-fade-1: rgba(246, 248, 250, 0.92);
+  --mm-surface: #FFFFFF;
+  --mm-surface-2: rgba(234, 238, 242, 0.94);
+  --mm-border: rgba(31, 35, 40, 0.12);
+  --mm-divider: rgba(31, 35, 40, 0.06);
+  --mm-highlight: rgba(255, 255, 255, 0.5);
+  --mm-text: #1F2328;
+  --mm-text-2: #59636E;
+  --mm-muted: #818B98;
+  --mm-accent-hover: #0167B8;
+  --mm-success: #1A7F37;
+  --mm-success-soft: rgba(26, 127, 55, 0.12);
+  --mm-success-strong: rgba(26, 127, 55, 0.22);
+  --mm-warning: #9A6700;
+  --mm-warning-soft: rgba(154, 103, 0, 0.12);
+  --mm-error: #CF222E;
+  --mm-error-soft: rgba(207, 34, 46, 0.08);
+  --mm-error-strong: rgba(207, 34, 46, 0.16);
+  --mm-error-border: rgba(207, 34, 46, 0.24);
+  --mm-fill: rgba(31, 35, 40, 0.06);
+  --mm-fill-2: rgba(31, 35, 40, 0.10);
+  --mm-fill-3: rgba(31, 35, 40, 0.16);
+  --mm-shadow: rgba(31, 35, 40, 0.22);
+  --mm-shadow-soft: rgba(31, 35, 40, 0.08);
+`
+// Échelles : typo, rayons, espacements (multiples de 4 px), poids 500/600.
+const SCALE = `
+  --fs-xs: 10px; --fs-s: 11px; --fs-m: 12px; --fs-l: 13px;
+  --fs-xl: 14px; --fs-2xl: 16px; --fs-3xl: 20px; --fs-4xl: 32px;
+  --r-s: 4px; --r-m: 8px; --r-l: 12px; --r-xl: 20px;
+  --w-medium: 500; --w-semibold: 600;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+`
+const ERROR_COLOR = "var(--mm-error)"
 
 // ── Shell command ──────────────────────────────────────────────────────────
 export const command =
@@ -34,21 +109,26 @@ export const refreshFrequency = 15000  // 15 s — réactif aux changements Appl
 
 // ── Styles ─────────────────────────────────────────────────────────────────
 export const className = `
+  ${TOKENS_DARK}
+  ${SCALE}
+  @media (prefers-color-scheme: light) {
+    ${TOKENS_LIGHT}
+  }
   top: 15px; left: 15px; width: 340px;
   max-height: 85vh;
   display: flex; flex-direction: column;
   font-family: -apple-system, 'SF Pro Text', system-ui, sans-serif;
-  color: #1c1c1e;
+  color: var(--mm-text);
   /* Glassmorphism : fond translucide + flou backdrop */
-  background: rgba(245, 245, 247, 0.82);
+  background: var(--mm-bg);
   backdrop-filter: blur(24px) saturate(180%);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
-  border-radius: 20px;
-  border: 0.5px solid rgba(255,255,255,0.6);
+  border-radius: var(--r-xl);
+  border: 0.5px solid var(--mm-border);
   box-shadow:
-    0 14px 56px rgba(0,0,0,0.28),
-    0 2px 8px rgba(0,0,0,0.08),
-    inset 0 1px 0 rgba(255,255,255,0.5);
+    0 14px 56px var(--mm-shadow),
+    0 2px 8px var(--mm-shadow-soft),
+    inset 0 1px 0 var(--mm-highlight);
   overflow: hidden;
 
 
@@ -62,9 +142,9 @@ export const className = `
     to { opacity: 1; transform: translateY(0); }
   }
   @keyframes pulseSoft {
-    0% { box-shadow: 0 0 0 0 rgba(232,133,47,0.45); }
-    70% { box-shadow: 0 0 0 6px rgba(232,133,47,0); }
-    100% { box-shadow: 0 0 0 0 rgba(232,133,47,0); }
+    0% { box-shadow: 0 0 0 0 var(--mm-accent-ring); }
+    70% { box-shadow: 0 0 0 6px transparent; }
+    100% { box-shadow: 0 0 0 0 transparent; }
   }
   @keyframes spin {
     to { transform: rotate(360deg); }
@@ -77,22 +157,22 @@ export const className = `
     overflow-y: auto;
     /* Gouttière uniforme : le 18px latéral était déjà la référence,
        le haut (12) et le bas (16) ne s'y accordaient pas. */
-    padding: 18px;
+    padding: 16px;
     animation: fadeIn 0.28s ease both;
   }
   .scroll::-webkit-scrollbar { width: 6px; }
-  .scroll::-webkit-scrollbar-thumb { background: rgba(0,0,0,0.22); border-radius: 3px; }
-  .scroll::-webkit-scrollbar-thumb:hover { background: rgba(0,0,0,0.38); }
+  .scroll::-webkit-scrollbar-thumb { background: var(--mm-fill-3); border-radius: var(--r-s); }
+  .scroll::-webkit-scrollbar-thumb:hover { background: var(--mm-muted); }
   .scroll::-webkit-scrollbar-track { background: transparent; }
 
-  .empty { font-size: 12.5px; color: #8a8a8e; font-style: italic; padding: 16px 0; text-align: center; animation: fadeIn 0.25s ease both; }
+  .empty { font-size: var(--fs-m); color: var(--mm-muted); font-style: italic; padding: 16px 0; text-align: center; animation: fadeIn 0.25s ease both; }
   .sectitle {
-    font-size: 10px; font-weight: 700; text-transform: uppercase;
-    letter-spacing: 0.06em; color: #6e6e73;
+    font-size: var(--fs-xs); font-weight: var(--w-semibold); text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--mm-text-2);
     margin: 4px 0 8px;
     animation: fadeIn 0.3s ease both;
   }
-  .sectitle:not(:first-child) { margin-top: 18px; }
+  .sectitle:not(:first-child) { margin-top: 16px; }
 
   /* Animation stagger sur les items des listes — appliquée au container */
   .anim > .row, .anim > .plcell {
@@ -116,64 +196,65 @@ export const className = `
 
   /* ── Music ─────────────────────────────────── */
   .searchbox {
-    display: flex; align-items: center; gap: 9px;
-    background: #fff;
-    border: 0.5px solid rgba(0,0,0,0.1);
-    border-radius: 11px;
+    display: flex; align-items: center; gap: 8px;
+    background: var(--mm-surface);
+    border: 0.5px solid var(--mm-border);
+    border-radius: var(--r-l);
     padding: 8px 12px;
     margin-bottom: 12px;
     transition: border-color 0.2s ease, box-shadow 0.2s ease;
   }
   .searchbox:focus-within {
-    border-color: rgba(0,122,255,0.6);
-    box-shadow: 0 0 0 3px rgba(0,122,255,0.12);
+    border-color: var(--mm-accent-ring);
+    box-shadow: 0 0 0 3px var(--mm-accent-soft);
   }
-  .searchbox:focus-within svg.ico { stroke: ${ACCENT}; transform: scale(1.05); }
+  .searchbox:focus-within svg.ico { stroke: var(--mm-accent); transform: scale(1.05); }
   .searchbox svg.ico { transition: transform 0.18s ease; }
-  .searchbox svg.ico { width: 15px; height: 15px; stroke: ${ACCENT}; stroke-width: 2.2; fill: none; flex: 0 0 auto; }
-  .searchbox input { flex: 1; border: none; outline: none; background: transparent; font-size: 13px; color: #1c1c1e; }
-  .searchbox input::placeholder { color: #aab2bd; }
-  .clearbtn { width: 18px; height: 18px; border-radius: 50%; background: rgba(120,120,128,0.18); color: #fff; display: flex; align-items: center; justify-content: center; font-size: 11px; line-height: 1; cursor: pointer; user-select: none; }
+  .searchbox svg.ico { width: 15px; height: 15px; stroke: var(--mm-accent); stroke-width: 2.2; fill: none; flex: 0 0 auto; }
+  .searchbox input { flex: 1; border: none; outline: none; background: transparent; font-size: var(--fs-l); color: var(--mm-text); }
+  .searchbox input::placeholder { color: var(--mm-muted); }
+  .clearbtn { width: 18px; height: 18px; border-radius: 50%; background: var(--mm-fill-2); color: var(--mm-text); display: flex; align-items: center; justify-content: center; font-size: var(--fs-s); line-height: 1; cursor: pointer; user-select: none; }
 
   /* Toggle mode recherche : morceaux ↔ playlists Deezer */
   .modepills {
-    display: flex; gap: 6px;
-    margin: -6px 0 12px;
+    display: flex; gap: 4px;
+    margin: -4px 0 12px;
   }
   .modepill {
     flex: 1;
-    padding: 6px 0;
-    border-radius: 8px;
+    padding: 4px 0;
+    border-radius: var(--r-m);
     text-align: center;
-    font-size: 11px; font-weight: 700;
-    color: #6e6e73;
-    background: rgba(120,120,128,0.12);
+    font-size: var(--fs-s); font-weight: var(--w-semibold);
+    color: var(--mm-text-2);
+    background: var(--mm-fill);
     cursor: pointer; user-select: none;
     transition: background 0.12s, color 0.12s;
   }
-  .modepill:hover { background: rgba(120,120,128,0.2); }
-  .modepill.active { background: ${ACCENT}; color: #fff; }
+  .modepill:hover { background: var(--mm-fill-2); }
+  .modepill.active { background: var(--mm-accent); color: var(--mm-on-accent); }
 
   /* Variante 2 colonnes pour la recherche playlists Deezer (place au creator). */
   .plgrid-search {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
-    gap: 14px;
+    gap: 12px;
     margin-bottom: 8px;
     width: 100%;
   }
   .plgrid-search .plcover {
     position: relative;
-    border-radius: 12px;
+    border-radius: var(--r-l);
     overflow: hidden;
   }
   .plbadge {
     position: absolute; top: 6px; right: 6px;
     padding: 2px 8px;
     border-radius: 999px;
-    background: rgba(0,0,0,0.55);
-    color: #fff;
-    font-size: 9.5px; font-weight: 700;
+    background: var(--mm-scrim);
+    color: var(--mm-on-accent);
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+    font-size: var(--fs-xs); font-weight: var(--w-semibold);
     letter-spacing: 0.02em;
     backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
@@ -181,12 +262,12 @@ export const className = `
   }
   .ploverlay {
     position: absolute; inset: 0;
-    background: linear-gradient(180deg, rgba(0,0,0,0) 45%, rgba(0,0,0,0.8));
+    background: linear-gradient(180deg, transparent 45%, var(--mm-scrim-strong));
     display: flex; align-items: flex-end; justify-content: center;
-    padding-bottom: 10px;
+    padding-bottom: 8px;
     opacity: 0;
     transition: opacity 0.18s ease;
-    font-size: 11px; font-weight: 700; color: #fff;
+    font-size: var(--fs-s); font-weight: var(--w-semibold); color: var(--mm-on-accent);
     pointer-events: none;
   }
   .plgrid-search .plcell:hover .ploverlay { opacity: 1; }
@@ -194,45 +275,45 @@ export const className = `
   /* Home : pas d'overlay au hover (le lift + shadow suffisent). L'overlay
      n'apparaît qu'en état loading (rendu conditionnel côté React). */
   .plgrid .ploverlay {
-    background: rgba(0,0,0,0.55);
+    background: var(--mm-scrim);
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 0;
-    font-size: 16px;
+    font-size: var(--fs-2xl);
     letter-spacing: 0.04em;
-    font-weight: 600;
-    color: rgba(255,255,255,0.95);
-    border-radius: 10px;
+    font-weight: var(--w-semibold);
+    color: var(--mm-on-accent);
+    border-radius: var(--r-l);
     opacity: 1;  /* rendu uniquement quand loading → toujours visible */
   }
-  .plgrid-search .plcaption { font-size: 12px; margin-top: 7px; }
+  .plgrid-search .plcaption { font-size: var(--fs-m); margin-top: 8px; }
   .plsub {
-    font-size: 10.5px; color: #8a8a8e;
+    font-size: var(--fs-xs); color: var(--mm-muted);
     text-align: center;
     margin-top: 2px;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .plcell.loading { opacity: 0.65; cursor: progress; pointer-events: none; }
-  .plcell.loading .ploverlay { opacity: 1; background: rgba(0,0,0,0.5); }
+  .plcell.loading .ploverlay { opacity: 1; background: var(--mm-scrim); }
 
   /* Mode Exportify — bandeau + grille de CSVs détectés */
   .expobanner {
     display: flex; gap: 8px; align-items: center;
     margin-bottom: 12px;
-    padding: 10px 12px;
-    background: rgba(120,120,128,0.08);
-    border-radius: 10px;
+    padding: 8px 12px;
+    background: var(--mm-fill);
+    border-radius: var(--r-l);
   }
   .expobtn {
-    background: linear-gradient(135deg, #1db954 0%, #168f3e 100%);
-    color: #fff;
-    padding: 6px 12px;
-    border-radius: 8px;
-    font-weight: 700;
-    font-size: 11.5px;
+    background: var(--mm-accent);
+    color: var(--mm-on-accent);
+    padding: 4px 12px;
+    border-radius: var(--r-m);
+    font-weight: var(--w-semibold);
+    font-size: var(--fs-s);
     cursor: pointer; user-select: none;
-    box-shadow: 0 1px 4px rgba(29,185,84,0.25);
+    box-shadow: 0 1px 4px var(--mm-accent-ring);
     transition: transform 0.12s;
     flex: 0 0 auto;
   }
@@ -240,42 +321,42 @@ export const className = `
   .expobtn:active { transform: scale(0.97); }
   .expohint {
     flex: 1;
-    font-size: 10.5px; color: #6e6e73;
+    font-size: var(--fs-xs); color: var(--mm-text-2);
     line-height: 1.4;
   }
   .modepills.subtle {
-    margin: 6px 0 10px;
-    gap: 5px;
+    margin: 4px 0 8px;
+    gap: 4px;
   }
   .modepills.subtle .modepill {
-    padding: 5px 0;
-    font-size: 10.5px;
-    border-radius: 7px;
+    padding: 4px 0;
+    font-size: var(--fs-xs);
+    border-radius: var(--r-m);
   }
   .dropzone {
-    border: 2px dashed rgba(120,120,128,0.32);
-    border-radius: 13px;
-    padding: 28px 14px 22px;
+    border: 2px dashed var(--mm-fill-3);
+    border-radius: var(--r-l);
+    padding: 28px 12px 20px;
     text-align: center;
-    font-size: 12.5px;
-    color: #4a4a4f;
+    font-size: var(--fs-m);
+    color: var(--mm-text-2);
     cursor: pointer;
     user-select: none;
     transition: border-color 0.18s, background 0.18s, transform 0.12s;
-    margin: 0 0 10px;
+    margin: 0 0 8px;
   }
   .dropzone:hover, .dropzone.active {
-    border-color: ${ACCENT};
-    background: rgba(0,122,255,0.06);
-    color: ${ACCENT};
+    border-color: var(--mm-accent);
+    background: var(--mm-accent-faint);
+    color: var(--mm-accent);
   }
   .dropzone.active {
     transform: scale(1.015);
     animation: dropPulse 1.4s ease-in-out infinite;
   }
   @keyframes dropPulse {
-    0%, 100% { box-shadow: 0 0 0 0 rgba(0,122,255,0); }
-    50% { box-shadow: 0 0 0 5px rgba(0,122,255,0.18); }
+    0%, 100% { box-shadow: 0 0 0 0 transparent; }
+    50% { box-shadow: 0 0 0 5px var(--mm-accent-soft); }
   }
   .dropzone.disabled {
     opacity: 0.7;
@@ -283,20 +364,20 @@ export const className = `
     border-style: solid;
   }
   .dropicon {
-    font-size: 26px;
-    color: ${ACCENT};
-    margin-bottom: 6px;
+    font-size: var(--fs-3xl);
+    color: var(--mm-accent);
+    margin-bottom: 4px;
     line-height: 1;
   }
   .dropsub {
-    font-size: 10.5px;
-    color: #8a8a8e;
+    font-size: var(--fs-xs);
+    color: var(--mm-muted);
     margin-top: 4px;
   }
   .pheadactions {
-    display: flex; gap: 6px;
+    display: flex; gap: 4px;
     flex: 0 0 auto;
-    margin-left: 6px;
+    margin-left: 4px;
   }
   .pheadbtn {
     transition: transform 0.12s ease, background 0.15s;
@@ -305,20 +386,20 @@ export const className = `
   .pheadbtn:active { transform: scale(0.92); }
   /* Bouton principal d'import direct dans le header — visible sans scroll. */
   .ibtn.pheadbtn.primary {
-    background: ${ACCENT};
-    color: #fff;
-    font-size: 14px; font-weight: 800;
-    box-shadow: 0 1px 4px rgba(0,122,255,0.35);
+    background: var(--mm-accent);
+    color: var(--mm-on-accent);
+    font-size: var(--fs-xl); font-weight: var(--w-semibold);
+    box-shadow: 0 1px 4px var(--mm-accent-ring);
   }
-  .ibtn.pheadbtn.primary:hover { background: #0068d6; }
+  .ibtn.pheadbtn.primary:hover { background: var(--mm-accent-hover); }
   /* Bouton "importer la sélection" quand des morceaux sont cochés. */
   .ibtn.pheadbtn.added {
-    background: ${SUCCESS};
-    color: #fff;
-    font-size: 11px; font-weight: 800;
+    background: var(--mm-success);
+    color: var(--mm-on-accent);
+    font-size: var(--fs-s); font-weight: var(--w-semibold);
     padding: 0 8px;
     width: auto; min-width: 30px;
-    border-radius: 13px;
+    border-radius: var(--r-l);
   }
 
   /* Barre d'import de PlaylistPreview — sticky en bas pour rester
@@ -328,7 +409,7 @@ export const className = `
     bottom: 0;
     margin: 8px -4px 0;
     padding: 8px 4px 4px;
-    background: linear-gradient(180deg, rgba(245,245,247,0) 0%, rgba(245,245,247,0.92) 30%, rgba(245,245,247,0.98) 100%);
+    background: linear-gradient(180deg, var(--mm-bg-fade-0) 0%, var(--mm-bg-fade-1) 30%, var(--mm-bg-solid) 100%);
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px);
     z-index: 5;
@@ -355,33 +436,33 @@ export const className = `
   /* ── Preview playlist (avant import) ────────────── */
   .preview { animation: fadeIn 0.22s ease both; }
   .phead {
-    display: flex; align-items: center; gap: 10px;
+    display: flex; align-items: center; gap: 8px;
     margin-bottom: 12px;
     padding-bottom: 12px;
-    border-bottom: 0.5px solid rgba(0,0,0,0.08);
+    border-bottom: 0.5px solid var(--mm-border);
   }
   .pback {
     flex: 0 0 auto;
     width: 28px; height: 28px;
     border-radius: 50%;
-    background: rgba(120,120,128,0.16);
-    color: #1c1c1e;
+    background: var(--mm-fill-2);
+    color: var(--mm-text);
     display: flex; align-items: center; justify-content: center;
-    font-size: 15px; font-weight: 700;
+    font-size: var(--fs-xl); font-weight: var(--w-semibold);
     cursor: pointer; user-select: none;
     transition: background 0.15s, transform 0.1s;
   }
-  .pback:hover { background: rgba(120,120,128,0.28); }
+  .pback:hover { background: var(--mm-fill-3); }
   .pback:active { transform: scale(0.92); }
   .phcover {
     flex: 0 0 auto;
     width: 48px; height: 48px;
-    border-radius: 8px;
+    border-radius: var(--r-m);
     background-size: cover; background-position: center;
-    background-color: rgba(0,0,0,0.06);
-    box-shadow: 0 2px 6px rgba(0,0,0,0.14);
+    background-color: var(--mm-divider);
+    box-shadow: 0 2px 6px var(--mm-shadow);
     display: flex; align-items: center; justify-content: center;
-    color: ${ACCENT}; font-size: 22px;
+    color: var(--mm-accent); font-size: var(--fs-3xl);
   }
   .phcover.cover-mosaic,
   .plcover.cover-mosaic {
@@ -398,31 +479,31 @@ export const className = `
     width: 100%; height: 100%;
     background-size: cover;
     background-position: center;
-    background-color: rgba(0,0,0,0.06);
+    background-color: var(--mm-divider);
   }
   .phbody { flex: 1; min-width: 0; }
   .phname {
-    font-size: 13.5px; font-weight: 700;
+    font-size: var(--fs-l); font-weight: var(--w-semibold);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .phmeta {
-    font-size: 10.5px; color: #6e6e73; margin-top: 2px;
+    font-size: var(--fs-xs); color: var(--mm-text-2); margin-top: 2px;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   /* Liste des titres : variante compacte de .row */
   .plist { margin-bottom: 8px; }
   .prow {
-    display: flex; align-items: center; gap: 9px;
-    padding: 5px 4px;
-    border-radius: 8px;
+    display: flex; align-items: center; gap: 8px;
+    padding: 4px 4px;
+    border-radius: var(--r-m);
     transition: background 0.15s ease;
   }
-  .prow:hover { background: rgba(0,0,0,0.04); }
+  .prow:hover { background: var(--mm-divider); }
   .prow .cover { width: 34px; height: 34px; }
   .prow .body { flex: 1; min-width: 0; }
-  .prow .tname { font-size: 12px; font-weight: 600; }
-  .prow .tartist { font-size: 10.5px; margin-top: 0; }
-  .prow .ibtn { width: 24px; height: 24px; font-size: 12px; }
+  .prow .tname { font-size: var(--fs-m); font-weight: var(--w-semibold); }
+  .prow .tartist { font-size: var(--fs-xs); margin-top: 0; }
+  .prow .ibtn { width: 24px; height: 24px; font-size: var(--fs-m); }
   /* Stagger anim pour les preview rows (s'ajoute à .anim > .row déjà défini) */
   .anim > .prow {
     opacity: 0; animation: rise 0.36s ease forwards;
@@ -442,124 +523,124 @@ export const className = `
   .plcell:active { transform: scale(0.96); }
   .plcover {
     width: 100%; aspect-ratio: 1;
-    border-radius: 10px;
+    border-radius: var(--r-l);
     background-size: cover; background-position: center;
-    background-color: rgba(0,0,0,0.06);
-    box-shadow: 0 2px 6px rgba(0,0,0,0.12);
+    background-color: var(--mm-divider);
+    box-shadow: 0 2px 6px var(--mm-border);
     display: flex; align-items: center; justify-content: center;
-    font-size: 32px; color: ${ACCENT};
+    font-size: var(--fs-4xl); color: var(--mm-accent);
     transition: box-shadow 0.2s ease;
   }
-  .plcell:hover .plcover { box-shadow: 0 6px 18px rgba(0,0,0,0.22); }
+  .plcell:hover .plcover { box-shadow: 0 6px 18px var(--mm-shadow); }
   .plcaption {
-    margin-top: 6px;
-    font-size: 11.5px; font-weight: 600;
+    margin-top: 4px;
+    font-size: var(--fs-s); font-weight: var(--w-semibold);
     text-align: center;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    color: #1c1c1e;
+    color: var(--mm-text);
   }
 
   .row {
-    display: flex; align-items: center; gap: 10px;
-    padding: 6px 6px;
-    border-radius: 9px;
+    display: flex; align-items: center; gap: 8px;
+    padding: 4px 4px;
+    border-radius: var(--r-m);
     cursor: pointer;
     transition: background 0.18s ease, transform 0.12s ease;
   }
-  .row:hover { background: rgba(0,0,0,0.04); transform: translateX(2px); }
-  .cover { width: 38px; height: 38px; border-radius: 6px; background-size: cover; background-position: center; background-color: rgba(0,0,0,0.06); flex: 0 0 auto; }
-  .tname { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .tartist { font-size: 11px; color: #6e6e73; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+  .row:hover { background: var(--mm-divider); transform: translateX(2px); }
+  .cover { width: 38px; height: 38px; border-radius: var(--r-m); background-size: cover; background-position: center; background-color: var(--mm-divider); flex: 0 0 auto; }
+  .tname { font-size: var(--fs-m); font-weight: var(--w-semibold); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tartist { font-size: var(--fs-s); color: var(--mm-text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
   .actions { display: flex; gap: 4px; flex: 0 0 auto; }
-  .ibtn { width: 26px; height: 26px; border-radius: 50%; background: rgba(120,120,128,0.14); color: #1c1c1e; display: flex; align-items: center; justify-content: center; font-size: 13px; cursor: pointer; user-select: none; transition: background 0.15s, color 0.15s, transform 0.1s; }
-  .ibtn:hover { background: rgba(120,120,128,0.24); }
+  .ibtn { width: 26px; height: 26px; border-radius: 50%; background: var(--mm-fill); color: var(--mm-text); display: flex; align-items: center; justify-content: center; font-size: var(--fs-l); cursor: pointer; user-select: none; transition: background 0.15s, color 0.15s, transform 0.1s; }
+  .ibtn:hover { background: var(--mm-fill-3); }
   .ibtn:active { transform: scale(0.93); }
-  .ibtn.playing { background: ${ACCENT}; color: #fff; }
-  .ibtn.added { background: ${SUCCESS}; color: #fff; }
-  .ibtn.inlib { background: rgba(52,199,89,0.15); color: ${SUCCESS}; font-size: 12px; }
-  .ibtn.inlib:hover { background: rgba(52,199,89,0.28); }
+  .ibtn.playing { background: var(--mm-accent); color: var(--mm-on-accent); }
+  .ibtn.added { background: var(--mm-success); color: var(--mm-on-accent); }
+  .ibtn.inlib { background: var(--mm-success-soft); color: var(--mm-success); font-size: var(--fs-m); }
+  .ibtn.inlib:hover { background: var(--mm-success-strong); }
   .importbtn {
-    width: 100%; padding: 10px 0;
-    border-radius: 11px;
-    background: linear-gradient(135deg, ${ACCENT}, #4a9eff);
-    color: #fff;
-    font-size: 13px; font-weight: 700;
+    width: 100%; padding: 8px 0;
+    border-radius: var(--r-l);
+    background: var(--mm-accent);
+    color: var(--mm-on-accent);
+    font-size: var(--fs-l); font-weight: var(--w-semibold);
     text-align: center;
     cursor: pointer; user-select: none;
     margin-top: 8px;
-    box-shadow: 0 2px 8px rgba(0,122,255,0.3);
+    box-shadow: 0 2px 8px var(--mm-accent-ring);
     transition: transform 0.12s ease, box-shadow 0.18s ease, background 0.2s ease;
   }
   .importbtn:hover {
-    background: linear-gradient(135deg, #0062cc, ${ACCENT});
-    box-shadow: 0 4px 14px rgba(0,122,255,0.45);
+    background: var(--mm-accent-hover);
+    box-shadow: 0 4px 14px var(--mm-accent-ring);
     transform: translateY(-1px);
   }
   .importbtn:active { transform: scale(0.98); }
-  .importbtn.disabled { background: rgba(120,120,128,0.3); cursor: not-allowed; box-shadow: none; transform: none; }
+  .importbtn.disabled { background: var(--mm-fill-3); color: var(--mm-muted); cursor: not-allowed; box-shadow: none; transform: none; }
 
   /* Loader pour la recherche music */
   .loader {
     display: inline-block;
     width: 14px; height: 14px;
-    border: 2px solid rgba(0,122,255,0.2);
-    border-top-color: ${ACCENT};
+    border: 2px solid var(--mm-accent-soft);
+    border-top-color: var(--mm-accent);
     border-radius: 50%;
     animation: spin 0.7s linear infinite;
     vertical-align: -2px;
-    margin-right: 6px;
+    margin-right: 4px;
   }
 
   /* Icon button click feedback */
   .ibtn { transition: background 0.15s ease, color 0.15s ease, transform 0.1s ease, box-shadow 0.15s ease; }
-  .ibtn:hover { box-shadow: 0 2px 6px rgba(0,0,0,0.1); }
+  .ibtn:hover { box-shadow: 0 2px 6px var(--mm-border); }
   .ibtn.playing { animation: pulseSoft 1.8s ease-in-out infinite; }
 
   /* ── Import progress & done ───────────────────── */
   .iblock {
-    background: #fff;
-    border: 0.5px solid rgba(0,0,0,0.1);
-    border-radius: 11px;
-    padding: 12px 14px;
+    background: var(--mm-surface);
+    border: 0.5px solid var(--mm-border);
+    border-radius: var(--r-l);
+    padding: 12px 12px;
     margin-top: 12px;
     animation: fadeIn 0.25s ease both;
   }
-  .iblock .ptitle { font-size: 12.5px; font-weight: 700; color: #1c1c1e; }
+  .iblock .ptitle { font-variant-numeric: tabular-nums; font-size: var(--fs-m); font-weight: var(--w-semibold); color: var(--mm-text); }
   .iblock .psub {
-    font-size: 11px; color: #6e6e73; margin-top: 3px;
+    font-size: var(--fs-s); color: var(--mm-text-2); margin-top: 4px;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .iblock .pbar {
-    height: 5px; border-radius: 3px;
-    background: rgba(0,0,0,0.1);
+    height: 5px; border-radius: var(--r-s);
+    background: var(--mm-border);
     overflow: hidden;
-    margin-top: 9px;
+    margin-top: 8px;
   }
   .iblock .pfill {
     height: 100%;
-    background: linear-gradient(90deg, ${ACCENT}, #4aa8ff);
-    border-radius: 3px;
+    background: var(--mm-accent);
+    border-radius: var(--r-s);
     transition: width 0.5s cubic-bezier(0.4, 0, 0.2, 1);
   }
   .iblock .psub.warn {
-    color: ${ACCENT_AMBER};
+    color: var(--mm-warning);
     white-space: normal;
   }
   .iblock .psub.warn code {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 10.5px;
-    background: rgba(232,133,47,0.12);
-    padding: 1px 4px; border-radius: 4px;
+    font-family: var(--mono);
+    font-size: var(--fs-xs);
+    background: var(--mm-warning-soft);
+    padding: 1px 4px; border-radius: var(--r-s);
   }
   .iblock .pfill.waiting {
-    background: linear-gradient(90deg, ${ACCENT_AMBER}, #f5b26b);
+    background: var(--mm-warning);
   }
-  .iblock .pbadge { font-size: 11.5px; font-weight: 700; color: ${SUCCESS}; }
-  .iblock .pbadge.fail { color: ${DANGER}; margin-left: 10px; }
-  .iblock .pbadge.skip { color: #8a8a8e; margin-left: 10px; }
+  .iblock .pbadge { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: var(--fs-s); font-weight: var(--w-semibold); color: var(--mm-success); }
+  .iblock .pbadge.fail { color: var(--mm-error); margin-left: 8px; }
+  .iblock .pbadge.skip { color: var(--mm-muted); margin-left: 8px; }
   .iblock .pdismiss {
     position: absolute; top: 8px; right: 12px;
-    font-size: 14px; color: #8a8a8e; line-height: 1;
+    font-size: var(--fs-xl); color: var(--mm-muted); line-height: 1;
     cursor: pointer;
   }
   .iblock { position: relative; }
@@ -569,26 +650,26 @@ export const className = `
   .ifails { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
   .ifail {
     display: flex; align-items: baseline; gap: 8px;
-    font-size: 10.5px; line-height: 1.35;
+    font-size: var(--fs-xs); line-height: 1.35;
   }
   .ifail-name {
-    flex: 1 1 auto; color: #1c1c1e;
+    flex: 1 1 auto; color: var(--mm-text);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  .ifail-why { flex: 0 0 auto; color: #8a8a8e; }
-  .ifail.more { color: #8a8a8e; justify-content: flex-start; }
+  .ifail-why { flex: 0 0 auto; color: var(--mm-muted); }
+  .ifail.more { color: var(--mm-muted); justify-content: flex-start; }
   .iretry {
-    margin-top: 10px;
+    margin-top: 8px;
     text-align: center;
-    padding: 6px 10px;
-    border-radius: 8px;
-    background: rgba(1,120,212,0.10);
-    color: ${ACCENT};
-    font-size: 11.5px; font-weight: 700;
+    padding: 4px 8px;
+    border-radius: var(--r-m);
+    background: var(--mm-accent-faint);
+    color: var(--mm-accent);
+    font-size: var(--fs-s); font-weight: var(--w-semibold);
     cursor: pointer; user-select: none;
     transition: background 0.15s;
   }
-  .iretry:hover { background: rgba(1,120,212,0.18); }
+  .iretry:hover { background: var(--mm-accent-soft); }
   .iretry.disabled { opacity: 0.5; pointer-events: none; }
   .iblock .ihead {
     display: flex; align-items: center; gap: 8px;
@@ -598,14 +679,14 @@ export const className = `
     flex: 0 0 auto;
     width: 22px; height: 22px;
     border-radius: 50%;
-    background: rgba(255,59,48,0.12);
-    color: ${DANGER};
+    background: var(--mm-error-soft);
+    color: var(--mm-error);
     display: flex; align-items: center; justify-content: center;
-    font-size: 12px; font-weight: 700;
+    font-size: var(--fs-m); font-weight: var(--w-semibold);
     cursor: pointer; user-select: none;
     transition: background 0.15s, transform 0.12s;
   }
-  .icancel:hover { background: rgba(255,59,48,0.22); transform: scale(1.08); }
+  .icancel:hover { background: var(--mm-error-strong); transform: scale(1.08); }
   .icancel:active { transform: scale(0.92); }
   .icancel.disabled { opacity: 0.4; pointer-events: none; }
 
@@ -623,7 +704,7 @@ export const className = `
     z-index: 20;
   }
   .import-sticky .iblock {
-    background: rgba(231,234,239,0.92);
+    background: var(--mm-surface-2);
     margin-top: 8px;
     margin-bottom: 8px;
   }
@@ -632,24 +713,53 @@ export const className = `
   .seemore {
     text-align: center;
     margin: 4px 0 12px;
-    padding: 5px 12px;
-    font-size: 11px; font-weight: 600;
-    color: ${ACCENT};
-    background: rgba(0,122,255,0.07);
-    border-radius: 8px;
+    padding: 4px 12px;
+    font-size: var(--fs-s); font-weight: var(--w-semibold);
+    color: var(--mm-accent);
+    background: var(--mm-accent-faint);
+    border-radius: var(--r-m);
     cursor: pointer; user-select: none;
     transition: background 0.15s;
   }
-  .seemore:hover { background: rgba(0,122,255,0.14); }
+  .seemore:hover { background: var(--mm-accent-soft); }
+
+  /* ── Découverte ───────────────────────────────── */
+  .dcard { margin-top: 0; }
+  .dcard .dhead { display: flex; align-items: center; gap: 8px; }
+  .dcard .dbody { flex: 1 1 auto; min-width: 0; }
+  .dcard .dname {
+    font-size: var(--fs-l); font-weight: var(--w-semibold); color: var(--mm-text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .dcard .dmeta {
+    font-size: var(--fs-s); color: var(--mm-muted); margin-top: 2px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .dcard .dbtn {
+    flex: 0 0 auto;
+    padding: 4px 12px;
+    border-radius: var(--r-m);
+    background: var(--mm-accent-faint);
+    color: var(--mm-accent);
+    font-size: var(--fs-s); font-weight: var(--w-semibold);
+    cursor: pointer; user-select: none;
+    transition: background 0.15s;
+  }
+  .dcard .dbtn:hover { background: var(--mm-accent-soft); }
+  .dcard .dbtn.disabled { opacity: 0.5; pointer-events: none; }
+  .dcard .dsection { margin-top: 12px; padding-top: 8px; border-top: 0.5px solid var(--mm-divider); position: relative; }
+  .dcard .dsection .pdismiss { top: 8px; right: 0; }
+  .dcard .psub.err { color: var(--mm-error); white-space: normal; }
 
   .blocked-music {
-    background: #fff5f5;
-    border: 0.5px solid #ffd5d5;
-    color: ${DANGER};
-    border-radius: 11px;
-    padding: 12px 14px;
+    background: var(--mm-error-soft);
+    border: 0.5px solid var(--mm-error-border);
+    color: var(--mm-error);
+    border-radius: var(--r-l);
+    padding: 12px 12px;
     margin-top: 12px;
-    font-size: 12px; font-weight: 600;
+    font-size: var(--fs-m); font-weight: var(--w-semibold);
     animation: fadeIn 0.25s ease both;
   }
 
@@ -661,13 +771,59 @@ export const className = `
   }
   .row .actions .ibtn {
     width: 24px; height: 24px;
-    font-size: 12px;
+    font-size: var(--fs-m);
   }
 `
 
 // ── Helpers communs ────────────────────────────────────────────────────────
 function escapeShellArg(s) {
   return "'" + String(s).replace(/'/g, "'\\''") + "'"
+}
+
+// Identifiants venus de tracks.json / Deezer : validés avant tout run(),
+// puis échappés quand même (défense en profondeur contre l'injection shell).
+const APPLE_ID_RE = /^[A-Fa-f0-9]{16}$/
+const DEEZER_ID_RE = /^[0-9]{1,20}$/
+
+function isAppleId(value) {
+  return APPLE_ID_RE.test(String(value || ""))
+}
+
+function isDeezerId(value) {
+  return DEEZER_ID_RE.test(String(value || ""))
+}
+
+// Identifiant de playlist Apple Music (persistent ID) : 16 hexadécimaux
+// majuscules, exactement ce que `home` renvoie. Tout le reste est ignoré.
+const PLAYLIST_ID_RE = /^[A-F0-9]{16}$/
+
+function isPlaylistId(value) {
+  return PLAYLIST_ID_RE.test(String(value || ""))
+}
+
+// Français : 0 et 1 au singulier.
+function plural(count, one, many) {
+  return `${count} ${count > 1 ? many : one}`
+}
+
+function relativeAge(iso, now = Date.now()) {
+  const t = new Date(iso || "").getTime()
+  if (!iso || isNaN(t)) return ""
+  const seconds = Math.max(0, Math.floor((now - t) / 1000))
+  if (seconds < 60) return "à l'instant"
+  if (seconds < 3600) return `il y a ${Math.floor(seconds / 60)} min`
+  if (seconds < 86400) return `il y a ${Math.floor(seconds / 3600)} h`
+  return `il y a ${Math.floor(seconds / 86400)} j`
+}
+
+// Un import ou un rafraîchissement tourne (le worker détaché écrit
+// "starting" avant "running" : les deux comptent).
+function isActive(status) {
+  return !!status && (status.status === "running" || status.status === "starting")
+}
+
+function isDiscovery(status) {
+  return !!status && status.kind === "discovery"
 }
 
 function trackCoverUrl(t) {
@@ -734,6 +890,238 @@ const IMPORT_REASONS = {
   import_error: "Erreur pendant l'import",
   no_apple_id: "Apple Music n'a pas répondu",
   recently_failed: "Déjà tenté il y a moins de 10 min",
+  deezer_unavailable: "Deezer ne répond pas — réessaie plus tard",
+  skipped_deezer_unavailable: "Deezer ne répond pas — réessaie plus tard",
+}
+
+// Refus au lancement (verrou) : le texte dépend de ce qu'on voulait faire.
+const BUSY_REASONS = {
+  import: {
+    ui_running: ["Music Manager est ouvert.", "Ferme l'app pour importer depuis le widget."],
+    widget_busy: ["Un import est déjà en cours.", "Attends qu'il se termine."],
+  },
+  discovery: {
+    ui_running: ["Music Manager est ouvert.", "Ferme l'app pour rafraîchir la Découverte."],
+    widget_busy: ["Une autre tâche est en cours.", "Réessaie quand elle sera terminée."],
+  },
+}
+
+function blockedLines(reason, kind) {
+  const table = BUSY_REASONS[kind === "discovery" ? "discovery" : "import"]
+  return table[reason] || table.widget_busy
+}
+
+// ── Découverte ─────────────────────────────────────────────────────────────
+
+const DISCOVERY_PHASES = {
+  starting: "Démarrage…",
+  scan: "Lecture de ta bibliothèque",
+  plan: "Choix des titres",
+  classify: "Bilan des titres écoutés",
+  import: "Ajout des nouveaux titres",
+  remove: "Retrait des titres non retenus",
+  playlist: "Mise à jour de la playlist",
+}
+
+const DISCOVERY_BLOCKED = {
+  name_collision:
+    "Tu as déjà une playlist « Découverte » : renomme-la pour que je puisse créer la mienne.",
+  apple_music_unavailable: "Apple Music ne répond pas : ouvre l'app Musique, puis réessaie.",
+}
+
+const DISCOVERY_WARNINGS = {
+  favorites_unavailable: "Je n'ai pas pu lire tes favoris : aucun titre retiré.",
+  playlists_unavailable: "Je n'ai pas pu lire tes playlists : aucun titre retiré.",
+  library_scan_suspect: "Ta bibliothèque semble incomplète : aucun titre retiré.",
+  playlist_missing: "La playlist « Découverte » avait été supprimée : je l'ai recréée.",
+}
+
+// Pendant l'import Apple Music (pas interruptible) : l'annulation attend la fin.
+const APPLE_IMPORT_FINISHING = "Apple Music termine l'import…"
+
+function cancellingLabel(status) {
+  return status && status.import_phase === "importing_apple" ? APPLE_IMPORT_FINISHING : "Annulation…"
+}
+
+const DISCOVERY_OUTCOME_WINDOW_MS = 30 * 60 * 1000
+
+function discoveryPhaseLabel(status) {
+  if (!status) return DISCOVERY_PHASES.starting
+  const phase = status.status === "starting" ? "starting" : status.phase
+  return DISCOVERY_PHASES[phase] || DISCOVERY_PHASES.starting
+}
+
+function discoverySummaryLine(summary, failedCount) {
+  const s = summary || {}
+  const parts = []
+  const imported = Number(s.imported) || 0
+  const removed = Number(s.removed) || 0
+  const adopted = Number(s.adopted) || 0
+  if (imported) parts.push(plural(imported, "ajouté", "ajoutés"))
+  if (removed) parts.push(plural(removed, "retiré", "retirés"))
+  if (adopted) parts.push(plural(adopted, "gardé", "gardés"))
+  if (failedCount) parts.push(plural(failedCount, "échec", "échecs"))
+  return parts.length ? parts.join(" · ") : "Rien n'a changé"
+}
+
+// Ce que la carte doit raconter du dernier rafraîchissement, ou null.
+// `ownRunId` : le run lancé depuis ce widget (montré même s'il est vieux).
+function discoveryOutcome(status, ownRunId, now = Date.now()) {
+  if (!isDiscovery(status)) return null
+  const state = status.status
+  if (!["done", "cancelled", "error", "crashed"].includes(state)) return null
+  const stamp = status.finished_at || status.started_at || ""
+  const t = new Date(stamp).getTime()
+  const recent = !isNaN(t) && now - t < DISCOVERY_OUTCOME_WINDOW_MS
+  const own = !!ownRunId && status.run_id === ownRunId
+  if (!recent && !own) return null
+  const summary = status.summary || {}
+  const failed = Array.isArray(status.failed) ? status.failed : []
+  if (state === "error") {
+    return {kind: "error", title: "Le rafraîchissement a échoué.",
+      lines: ["Détails dans le journal de Music Manager."], failed: []}
+  }
+  if (state === "crashed") {
+    return {kind: "error", title: "Le rafraîchissement s'est arrêté avant la fin.",
+      lines: ["Relance-le pour reprendre."], failed: []}
+  }
+  if (summary.blocked_reason) {
+    return {kind: "error", title: "Découverte non mise à jour.",
+      lines: [DISCOVERY_BLOCKED[summary.blocked_reason] ||
+        "La Découverte ne peut pas être mise à jour pour l'instant."], failed: []}
+  }
+  const lines = []
+  if (state === "cancelled" || summary.cancelled) {
+    lines.push("Interrompu — les titres déjà ajoutés restent.")
+  }
+  if ("playlist_count" in summary && summary.playlist_count === null && state === "done") {
+    lines.push("La playlist n'a pas pu être mise à jour dans Apple Music.")
+  }
+  for (const code of Array.isArray(summary.warnings) ? summary.warnings : []) {
+    if (DISCOVERY_WARNINGS[code]) lines.push(DISCOVERY_WARNINGS[code])
+  }
+  const warn = failed.length > 0 || lines.length > 0
+  return {kind: warn ? "warn" : "ok", title: discoverySummaryLine(summary, failed.length),
+    lines, failed}
+}
+
+function discoveryMeta(info, status, now = Date.now()) {
+  const parts = []
+  if (info && Number.isInteger(info.track_count)) {
+    parts.push(plural(info.track_count, "titre", "titres"))
+  }
+  // Le dernier run de discovery.json (home) ; à défaut le statut d'un run fini.
+  const finishedAt = isDiscovery(status) && status.status === "done" ? status.finished_at : ""
+  const lastRun = (info && info.last_run_at) || finishedAt
+  if (lastRun) {
+    const age = relativeAge(lastRun, now)
+    if (age) parts.push(`rafraîchie ${age}`)
+  }
+  if (!info) parts.push("pas encore créée")
+  return parts.join(" · ")
+}
+
+function DiscoveryCard({
+  info, status, outcome, blocked, launchError, launching, cancelling,
+  onPlay, onRefresh, onCancel, onDismiss,
+}) {
+  const running = isActive(status) && isDiscovery(status)
+  const total = Number(status && status.total) || 0
+  const current = Number(status && status.current) || 0
+  const pct = total ? Math.round(100 * current / total) : 0
+  const waiting = running && Number(status.waiting_seconds) > 0
+  const canPlay = !!info && !!info.name && isPlaylistId(info.persistent_id)
+  // Un import en cours tient le verrou : inutile de proposer un lancement refusé.
+  const busy = isActive(status) || launching
+  return (
+    <div className="iblock dcard">
+      <div className="dhead">
+        <div className="dbody">
+          <div className="dname">{(info && info.name) || "Découverte"}</div>
+          <div className="dmeta">{discoveryMeta(info, status)}</div>
+        </div>
+        {canPlay && (
+          <span className="ibtn inlib" onClick={onPlay} title="Lire dans Apple Music">▶</span>
+        )}
+        <span
+          className={"dbtn " + (busy ? "disabled" : "")}
+          onClick={busy ? undefined : onRefresh}
+          title="Remplacer les titres pas retenus par de nouveaux"
+        >
+          {launching ? "Lancement…" : info ? "Rafraîchir" : "Créer"}
+        </span>
+      </div>
+
+      {running && (
+        <div className="dsection">
+          <div className="ihead">
+            <div className="ptitle">
+              {cancelling ? cancellingLabel(status) : discoveryPhaseLabel(status)}
+              {!cancelling && status.phase === "import" && total > 0 ? ` ${current}/${total}` : ""}
+            </div>
+            {status.cancellable !== false && (
+              <span
+                className={"icancel " + (cancelling ? "disabled" : "")}
+                onClick={cancelling ? undefined : onCancel}
+                title="Interrompre le rafraîchissement"
+              >✗</span>
+            )}
+          </div>
+          {waiting ? (
+            <div className="psub warn">
+              YouTube limite les téléchargements — reprise dans {status.waiting_seconds}s
+            </div>
+          ) : (
+            status.current_title && <div className="psub">{status.current_title}</div>
+          )}
+          {status.phase === "import" && total > 0 && (
+            <div className="pbar">
+              <div className={"pfill" + (waiting ? " waiting" : "")} style={{width: pct + "%"}}/>
+            </div>
+          )}
+        </div>
+      )}
+
+      {!running && blocked && (
+        <div className="dsection">
+          {blocked.map((line, index) => (
+            <div className={"psub" + (index === 0 ? " err" : "")} key={index}>{line}</div>
+          ))}
+        </div>
+      )}
+
+      {!running && !blocked && launchError && (
+        <div className="dsection"><div className="psub err">{launchError}</div></div>
+      )}
+
+      {!running && !blocked && !launchError && outcome && (
+        <div className="dsection">
+          <span className="pdismiss" onClick={onDismiss} title="Fermer">×</span>
+          <div className="ptitle">
+            <span className={"pbadge " + (outcome.kind === "error" ? "fail" : outcome.kind === "warn" ? "skip" : "")}>
+              {outcome.kind === "ok" ? "✓ " : outcome.kind === "error" ? "✗ " : "! "}{outcome.title}
+            </span>
+          </div>
+          {outcome.lines.map((line, index) => (
+            <div className={"psub " + (outcome.kind === "error" ? "err" : "warn")} key={index}>{line}</div>
+          ))}
+          {outcome.failed.length > 0 && (
+            <div className="ifails">
+              {outcome.failed.slice(0, 4).map((entry, index) => (
+                <div className="ifail" key={(entry.isrc || "") + index}>
+                  <span className="ifail-name">{importEntryLabel(entry)}</span>
+                  <span className="ifail-why">{importReasonLabel(entry)}</span>
+                </div>
+              ))}
+              {outcome.failed.length > 4 && (
+                <div className="ifail more">+ {plural(outcome.failed.length - 4, "autre", "autres")}</div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
 }
 
 function importReasonLabel(entry) {
@@ -762,14 +1150,14 @@ function ImportProgress({status, onCancel, cancelling}) {
     <div className="iblock">
       <div className="ihead">
         <div className="ptitle">
-          {cancelling ? "Annulation…" : `Import ${current}/${total}…`}
+          {cancelling ? cancellingLabel(status) : `Import ${current}/${total}…`}
         </div>
         {onCancel && status.cancellable !== false && (
           <span
             className={"icancel " + (cancelling ? "disabled" : "")}
             onClick={cancelling ? undefined : onCancel}
             title="Annuler l'import"
-          >✕</span>
+          >✗</span>
         )}
       </div>
       {waiting ? (
@@ -858,6 +1246,7 @@ function PlaylistPreview({
 }) {
   const n = preview.tracks.length
   const skipped = preview.skipped || 0
+  const skippedDeezer = preview.skipped_deezer || 0
   const selN = stack.length
   // Deux dimensions indépendantes :
   //  - existsInAppleMusic : la playlist tourne déjà dans Apple Music →
@@ -883,6 +1272,9 @@ function PlaylistPreview({
             {n} titre{n > 1 ? "s" : ""}
             {preview.creator ? ` · ${preview.creator}` : ""}
             {skipped > 0 ? ` · ${skipped} sans ISRC` : ""}
+            {skippedDeezer > 0
+              ? ` · ${plural(skippedDeezer, "non vérifié", "non vérifiés")} (${IMPORT_REASONS.skipped_deezer_unavailable})`
+              : ""}
           </div>
         </div>
         {existsInAppleMusic && (
@@ -1002,12 +1394,6 @@ function MusicPanel({statusBlock, homeBlock}) {
   // 'tracks' (morceaux Deezer) | 'playlists' (playlists Deezer) |
   // 'exportify' (dépôt de CSV)
   const [mode, setMode] = useState("tracks")
-  // "Pour toi" : landing = grille de mix (artistes / genres / décennies /
-  // moods / récents). Le fetch initial ne résout AUCUN morceau, juste des
-  // covers, donc s'affiche en < 1s. Cache disque 6h côté Python.
-  // Ref du mix en cours de résolution (clic sur une case) — sert à
-  // afficher l'indicateur "Chargement…" sur la carte cliquée.
-  // ISRC / deezer_id en cours de résolution "Radio de ce titre".
   const [playlistResults, setPlaylistResults] = useState([])
   // deezer_id de la playlist dont on est en train de résoudre les tracks (clic en cours)
   const [resolvingId, setResolvingId] = useState(0)
@@ -1029,12 +1415,15 @@ function MusicPanel({statusBlock, homeBlock}) {
   // Bouton "voir plus" : par défaut limite à 2 lignes (6 cellules en 3-col grid).
   const [showAllPlaylists, setShowAllPlaylists] = useState(false)
   const [cancellingImport, setCancellingImport] = useState(false)
-  // Statut polled localement (toutes les 1.5s pendant un import). La refresh
-  // globale Übersicht ne se déclenche qu'à 60s — trop lent pour montrer
-  // l'avancement.
+  // Statut polled localement (toutes les 1.5 s pendant un import) : le
+  // refresh global Übersicht (refreshFrequency, 15 s) est trop lent pour
+  // montrer l'avancement.
   const [status, setStatus] = useState(initialStatus)
   const [dismissedRunAt, setDismissedRunAt] = useState("")
   const [retryingImport, setRetryingImport] = useState(false)
+  const [launchingDiscovery, setLaunchingDiscovery] = useState(false)
+  const [discoveryError, setDiscoveryError] = useState("")
+  const [dismissedDiscovery, setDiscoveryDismissed] = useState("")
   const audioRef = useRef(null)
   const reqIdRef = useRef(0)
   // Identifiant de l'import qu'on attend. `import-status` renvoie le fichier
@@ -1042,6 +1431,9 @@ function MusicPanel({statusBlock, homeBlock}) {
   // ce garde-fou, le premier poll lisait le résultat d'avant, croyait l'import
   // terminé et arrêtait de suivre celui qui venait de démarrer.
   const runIdRef = useRef("")
+  // Ce que le run attendu fait ("import" | "discovery") : en cas de worker
+  // jamais démarré, le message d'échec doit aller au bon endroit.
+  const runKindRef = useRef("import")
 
   function homePlaylistUid(p) {
     return (p && (p.persistent_id || p.name)) || ""
@@ -1067,7 +1459,7 @@ function MusicPanel({statusBlock, homeBlock}) {
   // bloquée "running" indéfiniment. On reset après 45s sans aucune
   // confirmation du worker.
   useEffect(() => {
-    if (!status || status.status !== "running") return
+    if (!isActive(status)) return
     const startedAt = Date.now()
     let sawWorker = false
     const id = setInterval(async () => {
@@ -1082,6 +1474,16 @@ function MusicPanel({statusBlock, homeBlock}) {
         if (!parsed || !parsed.status || stale) {
           if (!sawWorker && Date.now() - startedAt > 45000) {
             clearInterval(id)
+            if (runKindRef.current === "discovery") {
+              setStatus({
+                status: "error",
+                kind: "discovery",
+                run_id: expected,
+                finished_at: new Date().toISOString(),
+                error: "worker_not_started",
+              })
+              return
+            }
             setStatus({
               status: "done",
               completed: [],
@@ -1094,11 +1496,11 @@ function MusicPanel({statusBlock, homeBlock}) {
         }
         sawWorker = true
         setStatus(parsed)
-        if (parsed.status !== "running") clearInterval(id)
+        if (!isActive(parsed)) clearInterval(id)
       } catch (e) {}
     }, 1500)
     return () => clearInterval(id)
-  }, [status && status.status])
+  }, [isActive(status)])
 
   useEffect(() => {
     if (mode === "exportify") {
@@ -1119,8 +1521,8 @@ function MusicPanel({statusBlock, homeBlock}) {
       try {
         const arg = escapeShellArg(q)
         const cmd = mode === "playlists"
-          ? `${MM_RUN} search-playlists ${arg} --limit 9`
-          : `${MM_RUN} search ${arg} --limit 8`
+          ? `${MM_RUN} search-playlists --limit 9 -- ${arg}`
+          : `${MM_RUN} search --limit 8 -- ${arg}`
         const out = await run(cmd)
         if (myId !== reqIdRef.current) return
         const trimmed = (out || "").trim()
@@ -1182,7 +1584,7 @@ function MusicPanel({statusBlock, homeBlock}) {
     processCsvPath(filePath, filePath.split("/").pop())
   }
 
-  async function processCsvPath(filePath, displayName) {
+  async function processCsvPath(filePath, displayName, preferDisplayName = false) {
     // Chemin déjà absolu sur disque : on appelle direct le CLI.
     setCsvProcessing(true)
     setCsvError("")
@@ -1190,7 +1592,7 @@ function MusicPanel({statusBlock, homeBlock}) {
     setErrorMsg("")
     try {
       const out = await run(
-        `${MM_RUN} exportify-process-csv ${escapeShellArg(filePath)} 2>/dev/null`
+        `${MM_RUN} exportify-process-csv -- ${escapeShellArg(filePath)} 2>/dev/null`
       )
       const trimmed = (out || "").trim()
       const parsed = JSON.parse(trimmed || "{}")
@@ -1205,13 +1607,18 @@ function MusicPanel({statusBlock, homeBlock}) {
       }
       const skipNoIsrc = parsed.skipped_no_isrc || 0
       const skipNoDeezer = parsed.skipped_not_on_deezer || 0
+      // Deezer injoignable : ces titres ne sont pas absents, juste pas vérifiés.
+      const skipDeezerDown = parsed.skipped_deezer_unavailable || 0
       const fallbackName = (displayName || "Playlist").replace(/\.csv$/i, "")
       setPreviewPlaylist({
-        name: parsed.name || fallbackName,
+        // Fichier déposé : le CSV temporaire a un nom technique, on garde
+        // celui que l'utilisateur a déposé.
+        name: preferDisplayName ? fallbackName : (parsed.name || fallbackName),
         creator: parsed.creator || "",
         nb_tracks: parsed.nb_tracks || tracks.length,
         tracks,
         skipped: skipNoIsrc + skipNoDeezer,
+        skipped_deezer: skipDeezerDown,
         cover_url: "",
         cover_thumb: "",
       })
@@ -1231,7 +1638,7 @@ function MusicPanel({statusBlock, homeBlock}) {
     }
     setCsvProcessing(true)
     setCsvError("")
-    let tmpPath = ""
+    let tmpDir = ""
     try {
       const arrayBuffer = await file.arrayBuffer()
       const bytes = new Uint8Array(arrayBuffer)
@@ -1242,21 +1649,23 @@ function MusicPanel({statusBlock, homeBlock}) {
         )
       }
       const b64 = btoa(binary)
-      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_")
-      tmpPath = `/tmp/mm_dropped_${Date.now()}_${safeName}`
-      if (!tmpPath.toLowerCase().endsWith(".csv")) tmpPath += ".csv"
-      await run(
-        `printf '%s' ${escapeShellArg(b64)} | base64 -d > ${escapeShellArg(tmpPath)}`
+      // Dossier privé (umask 077 + mktemp -d, nom imprévisible) créé dans le
+      // même shell que l'écriture : pas de fichier prévisible dans /tmp.
+      const out = await run(
+        `umask 077; d=$(mktemp -d "\${TMPDIR:-/tmp}/mm_drop.XXXXXX") && ` +
+        `printf '%s' ${escapeShellArg(b64)} | base64 -d > "$d/drop.csv" && printf '%s' "$d"`
       )
+      tmpDir = (out || "").trim()
+      if (!tmpDir.includes("/mm_drop.")) throw new Error("mktemp")
       // setCsvProcessing reste true via processCsvPath
       setCsvProcessing(false)
-      await processCsvPath(tmpPath, file.name)
+      await processCsvPath(`${tmpDir}/drop.csv`, file.name, true)
     } catch (e) {
       setCsvError("Échec : " + String(e).slice(0, 80))
       setCsvProcessing(false)
     } finally {
-      if (tmpPath) {
-        run(`rm -f ${escapeShellArg(tmpPath)}`).catch(() => {})
+      if (tmpDir) {
+        run(`rm -rf -- ${escapeShellArg(tmpDir)}`).catch(() => {})
       }
     }
   }
@@ -1283,7 +1692,7 @@ function MusicPanel({statusBlock, homeBlock}) {
         ? ` --persistent-id ${escapeShellArg(p.persistent_id)}`
         : ""
       const out = await run(
-        `${MM_RUN} playlist-local-tracks ${nameArg}${pidArg} 2>/dev/null`
+        `${MM_RUN} playlist-local-tracks${pidArg} -- ${nameArg} 2>/dev/null`
       )
       const trimmed = (out || "").trim()
       const parsed = JSON.parse(trimmed || "{}")
@@ -1362,7 +1771,7 @@ function MusicPanel({statusBlock, homeBlock}) {
     // même échappement, jamais par concaténation brute.
     let cmd = `${MM_RUN} import-isrcs ${escapeShellArg(isrcs.join(","))} --detach`
     if (deezerIds.some(Boolean)) cmd += ` --deezer-ids ${escapeShellArg(deezerIds.join(","))}`
-    if (playlistName) cmd += ` --playlist-name ${escapeShellArg(playlistName)}`
+    if (playlistName) cmd += ` --playlist-name=${escapeShellArg(playlistName)}`
     if (coverUrl) cmd += ` --playlist-cover-url ${escapeShellArg(coverUrl)}`
     if (force) cmd += " --force"
 
@@ -1383,6 +1792,7 @@ function MusicPanel({statusBlock, homeBlock}) {
       return false
     }
     runIdRef.current = reply.run_id || ""
+    runKindRef.current = "import"
     setDismissedRunAt("")
     // Force le status à "running" pour démarrer le polling immédiatement.
     setStatus({
@@ -1415,6 +1825,62 @@ function MusicPanel({statusBlock, homeBlock}) {
     }
   }
 
+  // Rafraîchit « Découverte » en arrière-plan. Même protocole que les
+  // imports : on garde le run_id renvoyé et on ignore tout statut d'un autre
+  // run (CLAUDE.md « Import widget »). Aucun argument variable : rien à
+  // échapper, la commande est figée.
+  async function launchDiscovery() {
+    if (launchingDiscovery || isActive(status)) return
+    setLaunchingDiscovery(true)
+    setDiscoveryError("")
+    let reply = {}
+    try {
+      const out = await run(`${MM_RUN} discovery-refresh --detach 2>/dev/null`)
+      reply = JSON.parse((out || "").trim() || "{}")
+    } catch (e) {
+      setDiscoveryError("Le rafraîchissement n'a pas démarré.")
+      return
+    } finally {
+      setLaunchingDiscovery(false)
+    }
+    if (reply.status === "blocked") {
+      setStatus({
+        status: "blocked",
+        kind: "discovery",
+        reason: reply.reason || "widget_busy",
+        run_id: reply.run_id || "",
+        at: new Date().toISOString(),
+      })
+      return
+    }
+    if (reply.status !== "started") {
+      setDiscoveryError(
+        reply.reason === "no_data_root"
+          ? "Ouvre Music Manager une première fois pour choisir le dossier de données."
+          : "Le rafraîchissement n'a pas démarré."
+      )
+      return
+    }
+    runIdRef.current = reply.run_id || ""
+    runKindRef.current = "discovery"
+    setStatus({
+      status: "running",
+      kind: "discovery",
+      run_id: reply.run_id || "",
+      phase: "starting",
+      current: 0,
+      total: 0,
+      completed: [], failed: [], skipped: [],
+      current_title: "",
+    })
+  }
+
+  // Par persistent ID : une playlist de l'utilisateur peut porter le même nom.
+  function playDiscovery(info) {
+    if (!info || !isPlaylistId(info.persistent_id)) return
+    run(`${MM_RUN} play-playlist --persistent-id ${escapeShellArg(info.persistent_id)} 2>/dev/null`)
+  }
+
   // Clic sur une playlist Deezer : on résout ses tracks (avec titres/artistes/covers)
   // et on ouvre l'aperçu — l'utilisateur voit la liste avant de lancer l'import.
   async function pickPlaylist(pl) {
@@ -1423,7 +1889,10 @@ function MusicPanel({statusBlock, homeBlock}) {
     setErrorMsg("")
     setStack([])  // la sélection mode-tracks ne fuit pas dans la preview
     try {
-      const out = await run(`${MM_RUN} playlist-tracks ${pl.deezer_id} 2>/dev/null`)
+      if (!isDeezerId(pl.deezer_id)) { setErrorMsg("Playlist invalide."); return }
+      const out = await run(
+        `${MM_RUN} playlist-tracks ${escapeShellArg(String(pl.deezer_id))} 2>/dev/null`
+      )
       const trimmed = (out || "").trim()
       if (!trimmed) { setErrorMsg("Sortie vide depuis playlist-tracks."); return }
       const parsed = JSON.parse(trimmed)
@@ -1489,22 +1958,32 @@ function MusicPanel({statusBlock, homeBlock}) {
     setStack([])  // la sélection ne survit pas à la sortie de la preview
   }
   function playInAppleMusic(track) {
-    if (!track.apple_id) return
-    run(`${MM_RUN} play ${track.apple_id} 2>/dev/null`)
+    if (!isAppleId(track.apple_id)) return
+    run(`${MM_RUN} play ${escapeShellArg(track.apple_id)} 2>/dev/null`)
   }
   function playPlaylist(name) {
     if (!name) return
-    run(`${MM_RUN} play-playlist ${escapeShellArg(name)} 2>/dev/null`)
+    run(`${MM_RUN} play-playlist -- ${escapeShellArg(name)} 2>/dev/null`)
   }
 
-  const importing = status && status.status === "running"
+  // Une Découverte qui tourne n'est pas un import : elle s'affiche dans sa
+  // carte, pas dans la barre d'import.
+  const importing = isActive(status) && !isDiscovery(status)
   // Le fichier de statut persiste : sans borne de fraîcheur, un refus vieux
   // d'une semaine masquerait encore la home aujourd'hui.
-  const blocked = status && status.status === "blocked" && (() => {
+  const freshBlock = status && status.status === "blocked" && (() => {
     if (!status.at) return true  // ancien format, on fait confiance
     const t = new Date(status.at).getTime()
     return isNaN(t) || (Date.now() - t < 2 * 60 * 1000)
   })()
+  const blocked = freshBlock && !isDiscovery(status)
+  const discoveryBlocked = freshBlock && isDiscovery(status)
+    ? blockedLines(status.reason, "discovery")
+    : null
+  const discoveryResult = discoveryOutcome(status, runIdRef.current)
+  const discoveryOutcomeKey = (status && (status.run_id || status.finished_at)) || ""
+  const shownDiscoveryOutcome =
+    discoveryResult && discoveryOutcomeKey !== dismissedDiscovery ? discoveryResult : null
   const finishedAt = (status && status.finished_at) || ""
   const finishedRecently = (() => {
     if (!finishedAt) return false
@@ -1512,7 +1991,8 @@ function MusicPanel({statusBlock, homeBlock}) {
     return !isNaN(t) && (Date.now() - t < 5 * 60 * 1000)
   })()
   const justDone =
-    status && (status.status === "done" || status.status === "cancelled") &&
+    status && !isDiscovery(status) &&
+    (status.status === "done" || status.status === "cancelled") &&
     finishedRecently && finishedAt !== dismissedRunAt &&
     ((Array.isArray(status.completed) && status.completed.length > 0) ||
      (Array.isArray(status.failed) && status.failed.length > 0) ||
@@ -1525,7 +2005,7 @@ function MusicPanel({statusBlock, homeBlock}) {
   // Une fois que le status passe à autre chose que "running", on reset le flag
   // local "cancellingImport" pour permettre un futur annulation.
   useEffect(() => {
-    if (status && status.status !== "running" && cancellingImport) {
+    if (status && !isActive(status) && cancellingImport) {
       setCancellingImport(false)
     }
   }, [status && status.status])
@@ -1588,7 +2068,7 @@ function MusicPanel({statusBlock, homeBlock}) {
         >Exportify</div>
       </div>
 
-      {query && errorMsg && <div className="empty" style={{color: DANGER, fontWeight: 600}}>{errorMsg}</div>}
+      {query && errorMsg && <div className="empty" style={{color: ERROR_COLOR, fontWeight: 600}}>{errorMsg}</div>}
       {query && !errorMsg && searching && mode === "tracks" && results.length === 0 && (
         <div className="empty"><span className="loader"/>Recherche…</div>
       )}
@@ -1683,27 +2163,37 @@ function MusicPanel({statusBlock, homeBlock}) {
           </div>
 
           {csvError && (
-            <div className="empty" style={{color: DANGER, fontWeight: 600}}>{csvError}</div>
+            <div className="empty" style={{color: ERROR_COLOR, fontWeight: 600}}>{csvError}</div>
           )}
         </div>
       )}
 
-      {mode === "tracks" && query && stack.length > 0 && !importing && (
+      {mode === "tracks" && query && stack.length > 0 && !isActive(status) && (
         <div className="importbtn" onClick={doImport}>Importer {stack.length} morceau{stack.length > 1 ? "x" : ""}</div>
       )}
 
       {blocked && (
         <div className="blocked-music">
-          {status.reason === "ui_running" ? (
-            <>Music Manager est ouvert.<br/>Ferme l'app pour importer depuis le widget.</>
-          ) : (
-            <>Un import est déjà en cours.<br/>Attends qu'il se termine.</>
-          )}
+          {blockedLines(status.reason, "import")[0]}<br/>{blockedLines(status.reason, "import")[1]}
         </div>
       )}
 
       {showHome && (
         <div>
+          <div className="sectitle">Découverte</div>
+          <DiscoveryCard
+            info={home.discovery && isPlaylistId(home.discovery.persistent_id) ? home.discovery : null}
+            status={status}
+            outcome={shownDiscoveryOutcome}
+            blocked={discoveryBlocked}
+            launchError={discoveryError}
+            launching={launchingDiscovery}
+            cancelling={cancellingImport && isDiscovery(status)}
+            onPlay={() => playDiscovery(home.discovery)}
+            onRefresh={launchDiscovery}
+            onCancel={cancelImport}
+            onDismiss={() => setDiscoveryDismissed(discoveryOutcomeKey)}
+          />
           {hasPlaylists && <div className="sectitle">Playlists</div>}
           {hasPlaylists && (() => {
             const all = home.playlists
@@ -1774,7 +2264,9 @@ function MusicPanel({statusBlock, homeBlock}) {
               </div>
             </>
           )}
-          {!hasPlaylists && !hasRecent && <div className="empty">Aucune donnée musique</div>}
+          {!hasPlaylists && !hasRecent && !home.discovery && (
+            <div className="empty">Aucune donnée musique</div>
+          )}
         </div>
       )}
 

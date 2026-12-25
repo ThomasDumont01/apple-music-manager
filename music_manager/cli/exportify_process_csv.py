@@ -31,14 +31,20 @@ import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-from music_manager.core.config import Paths, load_config
-from music_manager.core.io import load_json, read_csv_flexible
+from music_manager.cli._common import load_isrc_index
+from music_manager.core.config import load_config
+from music_manager.core.io import read_csv_flexible
+from music_manager.core.normalize import clean_isrc
 from music_manager.services.apple import apple_ids_exist
-from music_manager.services.resolver import deezer_get
+from music_manager.services.resolver import deezer_get_checked
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
 _MAX_WORKERS = 8
+
+# Lookup outcomes other than an enriched track dict
+_NOT_FOUND = "not_found"
+_UNAVAILABLE = "unavailable"
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
@@ -66,8 +72,8 @@ def main(args: list[str]) -> int:
     seen: set[str] = set()
     skipped_no_isrc = 0
     for row in rows:
-        isrc = (row.get("isrc") or "").strip().upper()
-        if not isrc:
+        isrc = clean_isrc(row.get("isrc"))
+        if not isrc:  # missing or malformed: never sent to a Deezer URL
             skipped_no_isrc += 1
             continue
         if isrc in seen:
@@ -81,7 +87,7 @@ def main(args: list[str]) -> int:
             }
         )
 
-    enriched, not_on_deezer = _enrich_via_deezer(pending)
+    enriched, not_on_deezer, deezer_unavailable = _enrich_via_deezer(pending)
 
     library_index = _load_library_index()
     candidate_ids = [
@@ -95,11 +101,11 @@ def main(args: list[str]) -> int:
         track["apple_id"] = apple_id
 
     basename = os.path.splitext(os.path.basename(path))[0]
-    # Fallback playlist cover : 1ère track avec un cover. Permet à
-    # ``import-isrcs --playlist-cover-url`` de poser une cover Apple Music
-    # cohérente même si le CSV ne fournit pas la sienne.
+    # Fallback playlist cover: first track with a cover, so that
+    # ``import-isrcs --playlist-cover-url`` can set a consistent Apple Music
+    # cover even when the CSV doesn't provide one.
     fallback_cover = next(
-        (t["cover_url"] for t in enriched if t.get("cover_url")),
+        (track["cover_url"] for track in enriched if track.get("cover_url")),
         "",
     )
     payload = {
@@ -110,6 +116,7 @@ def main(args: list[str]) -> int:
         "tracks": enriched,
         "skipped_no_isrc": skipped_no_isrc,
         "skipped_not_on_deezer": not_on_deezer,
+        "skipped_deezer_unavailable": deezer_unavailable,
         "source_path": path,
     }
     sys.stdout.write(json.dumps(payload, ensure_ascii=False))
@@ -119,15 +126,21 @@ def main(args: list[str]) -> int:
 # ── Private Functions ────────────────────────────────────────────────────────
 
 
-def _enrich_via_deezer(pending: list[dict]) -> tuple[list[dict], int]:
-    """Resolve every ISRC via Deezer in parallel. Returns (enriched, not_found_count)."""
-    if not pending:
-        return [], 0
+def _enrich_via_deezer(pending: list[dict]) -> tuple[list[dict], int, int]:
+    """Resolve every ISRC via Deezer in parallel.
 
-    def lookup(track: dict) -> dict | None:
-        data = deezer_get(f"/track/isrc:{track['isrc']}")
+    Returns (enriched, not_found_count, unavailable_count): an outage is
+    counted apart so it's never reported as "not on Deezer".
+    """
+    if not pending:
+        return [], 0, 0
+
+    def lookup(track: dict) -> dict | str:
+        status, data = deezer_get_checked(f"/track/isrc:{track['isrc']}")
+        if status == "unavailable":
+            return _UNAVAILABLE
         if not data or "error" in data:
-            return None
+            return _NOT_FOUND
         album = data.get("album") or {}
         cover = album.get("cover_medium") or album.get("cover") or album.get("cover_big") or ""
         artist_obj = data.get("artist") or {}
@@ -145,28 +158,12 @@ def _enrich_via_deezer(pending: list[dict]) -> tuple[list[dict], int]:
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
         results = list(pool.map(lookup, pending))
 
-    enriched = [t for t in results if t is not None]
-    not_found = sum(1 for t in results if t is None)
-    return enriched, not_found
+    enriched = [result for result in results if isinstance(result, dict)]
+    not_found = sum(1 for result in results if result == _NOT_FOUND)
+    unavailable = sum(1 for result in results if result == _UNAVAILABLE)
+    return enriched, not_found, unavailable
 
 
 def _load_library_index() -> dict[str, str]:
     """Map known ISRC (upper) → apple_id, read from tracks.json."""
-    config = load_config()
-    data_root = str(config.get("data_root") or "")
-    if not data_root or not os.path.isdir(data_root):
-        return {}
-    paths = Paths(data_root)
-    if not os.path.isfile(paths.tracks_path):
-        return {}
-    data = load_json(paths.tracks_path)
-    index: dict[str, str] = {}
-    for apple_id, entry in data.items():
-        if not isinstance(entry, dict):
-            continue
-        isrc = str(entry.get("isrc") or "").strip().upper()
-        if not isrc:
-            continue
-        stored_apple_id = str(entry.get("apple_id") or apple_id or "").strip()
-        index[isrc] = stored_apple_id
-    return index
+    return load_isrc_index(load_config())

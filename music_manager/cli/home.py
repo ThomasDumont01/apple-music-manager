@@ -12,10 +12,21 @@ Output shape::
         ...
       ],
       "playlists": [
-        {"name": "...", "persistent_id": "ABCD...", "count": 42},
+        {"name": "...", "persistent_id": "ABCD...", "count": 42, "parent_name": ""},
         ...
-      ]
+      ],
+      "discovery": {   # our "Découverte" playlist (stored persistent ID) or null
+        "name": "Découverte", "persistent_id": "...", "track_count": 30,
+        "last_run_at": "2026-12-25T12:00:00+00:00"   # last refresh ("" if none)
+      }
     }
+
+The discovery playlist is recognised by the persistent ID stored in
+``discovery.json`` only — a user playlist that merely shares the name stays
+in ``playlists``.
+
+Every ``apple_id`` / ``persistent_id`` matches ``^[A-F0-9]{16}$`` (or is "")
+— the widget passes them to shell commands.
 
 Both arrays may be empty when the data is unavailable (no tracks.json,
 Apple Music silent, etc.) — the widget handles that gracefully.
@@ -26,6 +37,7 @@ import functools
 import json
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import urllib.parse
@@ -36,6 +48,12 @@ from music_manager.core.io import load_json
 # ── Constants ────────────────────────────────────────────────────────────────
 
 _DEFAULT_RECENT_LIMIT = 10
+
+# The widget passes these IDs to shell commands: only canonical ones leave.
+_APPLE_ID_RE = re.compile(r"^[A-F0-9]{16}$")
+
+# Discovery playlists live in their own folder; the widget shows them in a
+# dedicated section, never among the user's own playlists.
 _DEFAULT_PLAYLIST_LIMIT = 30
 
 # Covers live next to the widget JSX so Übersicht can load them with a
@@ -121,9 +139,14 @@ def main(args: list[str]) -> int:
     parser.add_argument("--playlist-limit", type=int, default=_DEFAULT_PLAYLIST_LIMIT)
     parsed = parser.parse_args(args)
 
+    discovery_id, last_run_at = _discovery_state()
+    playlists, discovery = _split_discovery(
+        _playlists(max(1, parsed.playlist_limit), discovery_id), discovery_id, last_run_at
+    )
     payload = {
         "recent": _recent_tracks(max(1, parsed.recent_limit)),
-        "playlists": _playlists(max(1, parsed.playlist_limit)),
+        "playlists": playlists,
+        "discovery": discovery,
     }
     sys.stdout.write(json.dumps(payload, ensure_ascii=False))
     return 0
@@ -156,8 +179,8 @@ def _recent_tracks(limit: int) -> list[dict]:
         imported = str(entry.get("imported_at") or "").strip()
         if not imported:
             continue
-        stored_apple_id = str(entry.get("apple_id") or apple_id or "").strip()
-        if not stored_apple_id:
+        stored_apple_id = str(entry.get("apple_id") or apple_id or "").strip().upper()
+        if not _APPLE_ID_RE.match(stored_apple_id):
             continue
         eligible.append((imported, _format_recent(entry, stored_apple_id)))
 
@@ -178,7 +201,7 @@ def _format_recent(entry: dict, apple_id: str) -> dict:
     }
 
 
-def _playlists(limit: int) -> list[dict]:
+def _playlists(limit: int, discovery_id: str) -> list[dict]:
     """Return user playlists with cached local covers.
 
     Covers are extracted on first access via iTunesLibrary (PyObjC) and
@@ -221,19 +244,59 @@ def _playlists(limit: int) -> list[dict]:
             for path in entry.get("mosaic_cover_paths") or []
             if _asset_filename(path)
         ][:4]
+        persistent_id = str(entry.get("persistent_id") or "").upper()
         items.append(
             {
                 "name": name,
-                "persistent_id": str(entry.get("persistent_id") or ""),
+                "persistent_id": persistent_id if _APPLE_ID_RE.match(persistent_id) else "",
+                "parent_name": str(entry.get("parent_name") or ""),
                 "count": int(entry.get("count") or 0),
                 "cover_filename": cover_filename,
                 "mosaic_cover_filenames": mosaic_cover_filenames,
                 "is_favorite": bool(entry.get("is_favorite")),
             }
         )
-        if len(items) >= limit:
+        # The limit applies to the user's own playlists; ours rides along.
+        own = [item for item in items if not _is_discovery(item, discovery_id)]
+        if len(own) >= limit:
             break
     return items
+
+
+def _discovery_state() -> tuple[str, str]:
+    """(persistent ID of our "Découverte" playlist, ISO time of its last refresh).
+
+    Both "" when unknown (no data folder, never created / refreshed).
+    """
+    config = load_config()
+    data_root = str(config.get("data_root") or "")
+    if not data_root or not os.path.isdir(data_root):
+        return "", ""
+    from music_manager.services.discovery_store import DiscoveryStore  # noqa: PLC0415
+
+    store = DiscoveryStore(Paths(data_root).discovery_path)
+    last_run_at = store.last_run().get("at")
+    return store.playlist_id(), last_run_at if isinstance(last_run_at, str) else ""
+
+
+def _is_discovery(item: dict, discovery_id: str) -> bool:
+    return bool(discovery_id) and item.get("persistent_id") == discovery_id
+
+
+def _split_discovery(
+    items: list[dict], discovery_id: str, last_run_at: str
+) -> tuple[list[dict], dict | None]:
+    """Separate our discovery playlist (by persistent ID) from the user's own."""
+    own = [item for item in items if not _is_discovery(item, discovery_id)]
+    ours = next((item for item in items if _is_discovery(item, discovery_id)), None)
+    if ours is None:
+        return own, None
+    return own, {
+        "name": ours["name"],
+        "persistent_id": ours["persistent_id"],
+        "track_count": ours["count"],
+        "last_run_at": last_run_at,
+    }
 
 
 def _asset_filename(path: object) -> str:

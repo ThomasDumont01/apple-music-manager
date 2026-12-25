@@ -95,10 +95,12 @@ def tag_audio_file(
         audio["\xa9day"] = [track.release_date[:4]]
     if track.album_artist:
         audio["aART"] = [track.album_artist]
-    if track.track_number is not None:
-        audio["trkn"] = [(int(track.track_number), int(track.total_tracks or 0))]
-    if track.disk_number:
-        audio["disk"] = [(int(track.disk_number), int(track.total_discs or 0))]
+    track_number = _as_int(track.track_number)
+    if track_number:
+        audio["trkn"] = [(track_number, _as_int(track.total_tracks))]
+    disk_number = _as_int(track.disk_number)
+    if disk_number:
+        audio["disk"] = [(disk_number, _as_int(track.total_discs))]
     if track.isrc:
         audio["----:com.apple.iTunes:ISRC"] = [track.isrc.encode("utf-8")]
     audio["rtng"] = [1 if track.explicit else 0]  # 1 = explicit, 0 = none
@@ -310,3 +312,11 @@ def _embed_cover(audio: MP4, cover_path: str) -> None:
         from music_manager.core.logger import log_event  # noqa: PLC0415
 
         log_event("tagger_error", func="_embed_cover", file=cover_path, error=str(exc))
+
+
+def _as_int(value: object) -> int:
+    """Tag number from store data ("" / None / "3" / "abc" → 0 or the int)."""
+    try:
+        return int(value or 0)  # type: ignore[call-overload]
+    except (TypeError, ValueError):
+        return 0

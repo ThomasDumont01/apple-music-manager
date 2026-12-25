@@ -42,7 +42,10 @@ select = ["E", "F", "W", "I", "UP", "PLC", "PLE", "PLW"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
-markers = ["integration: tests requiring Apple Music and real audio files"]
+markers = [
+    "integration: tests requiring Apple Music and real audio files",
+    "perf: wall-clock thresholds, flaky on a loaded machine (skip with -m 'not perf')",
+]
 
 [build-system]
 requires = ["hatchling"]

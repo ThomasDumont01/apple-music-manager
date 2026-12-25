@@ -3,26 +3,47 @@
 import threading
 import time
 
+import pytest
+
+from music_manager.services import resolver
 from music_manager.services.resolver import _RateLimiter
 
 
-def test_limiter_allows_a_full_burst_without_waiting() -> None:
+class _FakeClock:
+    """Injected clock: sleep() advances time instantly (no wall-clock wait)."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def test_limiter_allows_a_full_burst_without_waiting(monkeypatch) -> None:
     """Up to max_calls in one window must go through immediately."""
+    clock = _FakeClock()
+    monkeypatch.setattr(resolver, "time", clock)
     limiter = _RateLimiter(max_calls=10, period=5.0)
-    start = time.monotonic()
     for _ in range(10):
         limiter.acquire()
-    assert time.monotonic() - start < 0.5
+    assert clock.sleeps == []
 
 
-def test_limiter_blocks_the_call_over_budget() -> None:
+def test_limiter_blocks_the_call_over_budget(monkeypatch) -> None:
     """The (max_calls + 1)th call waits for the window to slide."""
+    clock = _FakeClock()
+    monkeypatch.setattr(resolver, "time", clock)
     limiter = _RateLimiter(max_calls=3, period=0.6)
     for _ in range(3):
         limiter.acquire()
-    start = time.monotonic()
+    clock.now += 0.1
     limiter.acquire()
-    assert time.monotonic() - start >= 0.4
+    assert sum(clock.sleeps) == pytest.approx(0.5)
 
 
 def test_limiter_caps_the_rate_across_threads() -> None:

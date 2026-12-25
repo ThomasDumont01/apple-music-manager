@@ -145,11 +145,16 @@ def test_progress_empty_library(tmp_path) -> None:
     albums = Albums(str(tmp_path / "a.json"))
 
     calls = []
-    identify_library(
+    result = identify_library(
         tracks,
         albums,
         on_progress=lambda c, t: calls.append((c, t)),
     )
+    assert result.isrc_from_files == 0
+    assert result.auto_validated == 0
+    assert result.albums_to_review == []
+    assert all(done <= total for done, total in calls)
+    assert tracks.all() == {}
 
     # No tracks → progress called with (0, 0) or not at all
     # Should not crash

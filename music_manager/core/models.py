@@ -71,6 +71,7 @@ class Track(_BaseEntry):
     cover_url: str = ""  # iTunes 3000x3000 or Deezer fallback
     preview_url: str = ""  # Deezer 30s preview
     deezer_id: int = 0
+    artist_id: int = 0  # Deezer artist ID → discovery seeds (no extra API call)
 
     # Apple Music
     apple_id: str = ""
@@ -89,6 +90,7 @@ class Track(_BaseEntry):
     # Usage stats (Apple Music — captured during library scan)
     loved: bool = False
     play_count: int = 0
+    skip_count: int = 0
     last_played: str = ""  # ISO date
     added_date: str = ""  # ISO date
 
@@ -155,6 +157,7 @@ class LibraryEntry(_BaseEntry):
     # Usage stats (Apple Music — captured during library scan)
     loved: bool = False
     play_count: int = 0
+    skip_count: int = 0
     last_played: str = ""  # ISO date
     added_date: str = ""  # ISO date
 

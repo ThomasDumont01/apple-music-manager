@@ -20,13 +20,12 @@ import argparse
 import json
 import os
 import sys
+from typing import Any
 
 from music_manager.core.config import Paths, load_config
-from music_manager.core.io import load_json
+from music_manager.core.io import load_json_readonly
 
 # ── Constants ────────────────────────────────────────────────────────────────
-
-_ITUNES_LIB_BUNDLE = "/System/Library/Frameworks/iTunesLibrary.framework"
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
@@ -95,7 +94,7 @@ def _load_tracks_index() -> dict[str, dict]:
     paths = Paths(data_root)
     if not os.path.isfile(paths.tracks_path):
         return {}
-    data = load_json(paths.tracks_path)
+    data = load_json_readonly(paths.tracks_path)
     return {key: entry for key, entry in data.items() if isinstance(entry, dict)}
 
 
@@ -108,22 +107,10 @@ def _load_playlist_items(name: str, persistent_id: str = "") -> list[dict] | Non
 
     Returns None if iTunesLibrary is unavailable or the playlist doesn't exist.
     """
-    try:
-        import objc  # noqa: PLC0415
-    except ImportError:
-        return None
+    from music_manager.services.apple import open_itunes_library  # noqa: PLC0415
 
-    try:
-        objc.loadBundle(  # type: ignore[attr-defined]
-            "iTunesLibrary",
-            {},
-            bundle_path=_ITUNES_LIB_BUNDLE,
-        )
-        ITLibrary = objc.lookUpClass("ITLibrary")  # type: ignore[attr-defined]
-        library = ITLibrary.alloc().initWithAPIVersion_error_("1.1", None)
-        if library is None:
-            return None
-    except Exception:  # noqa: BLE001
+    library: Any = open_itunes_library()
+    if library is None:
         return None
 
     target_pid = (persistent_id or "").strip().upper()

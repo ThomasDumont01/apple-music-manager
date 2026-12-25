@@ -20,13 +20,15 @@ Errors are surfaced as ``{"error": "..."}`` on stdout, exit code 1.
 
 import argparse
 import json
-import os
 import sys
 
-from music_manager.core.config import Paths, load_config
-from music_manager.core.io import load_json
+from music_manager.cli._common import load_isrc_index
+from music_manager.core.config import load_config
 from music_manager.services.apple import apple_ids_exist
 from music_manager.services.resolver import configure, search_deezer_free
+
+# ── Constants ────────────────────────────────────────────────────────────────
+
 
 # ── Entry point ──────────────────────────────────────────────────────────────
 
@@ -50,9 +52,9 @@ def main(args: list[str]) -> int:
         return 1
 
     library_index = _load_library_index()
-    # Filtrer les apple_id orphelins : tracks.json peut référencer des IDs
-    # supprimés depuis Apple Music. On ne valide que les IDs qui apparaissent
-    # dans les résultats — pas le store entier (coût AppleScript).
+    # Drop orphaned apple_ids: tracks.json may reference IDs deleted from
+    # Apple Music since. Only IDs present in the results are checked — not
+    # the whole store (AppleScript cost).
     candidate_ids = [
         library_index[(item.get("isrc") or "").upper()]
         for item in raw
@@ -72,26 +74,7 @@ def main(args: list[str]) -> int:
 
 def _load_library_index() -> dict[str, str]:
     """Map known ISRC (upper) → apple_id, read from tracks.json."""
-    config = load_config()
-    data_root = str(config.get("data_root") or "")
-    if not data_root or not os.path.isdir(data_root):
-        return {}
-    paths = Paths(data_root)
-    if not os.path.isfile(paths.tracks_path):
-        return {}
-    data = load_json(paths.tracks_path)
-    index: dict[str, str] = {}
-    for apple_id, entry in data.items():
-        if not isinstance(entry, dict):
-            continue
-        isrc = str(entry.get("isrc") or "").strip().upper()
-        if not isrc:
-            continue
-        # Prefer the stored apple_id field; fall back to the JSON key (which
-        # is the Apple Music persistent ID for entries hydrated by the scan).
-        stored_apple_id = str(entry.get("apple_id") or apple_id or "").strip()
-        index[isrc] = stored_apple_id
-    return index
+    return load_isrc_index(load_config())
 
 
 def _format_track(item: dict, library_index: dict[str, str]) -> dict:

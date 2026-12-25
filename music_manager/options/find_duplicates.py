@@ -1,11 +1,12 @@
 """Find and manage duplicate tracks in library."""
 
 from music_manager.core.io import load_json, save_json
+from music_manager.core.logger import log_event
 from music_manager.core.normalize import first_artist, normalize, prepare_title
 from music_manager.services.apple import (
-    delete_tracks,
-    list_playlists_with_tracks,
-    rebuild_playlist,
+    delete_tracks_detailed,
+    read_playlists,
+    rebuild_playlist_by_pid,
 )
 from music_manager.services.tracks import Tracks
 
@@ -61,17 +62,23 @@ def best_version(group: list[dict]) -> int:
 def remove_duplicates(apple_ids: list[str], tracks_store: Tracks) -> int:
     """Remove duplicate tracks from Apple Music and store.
 
+    Only ids Apple Music confirms deleted leave the store: an AppleScript
+    failure or a partial delete never drops a live track from tracks.json.
     Returns count of tracks deleted from Apple Music.
     """
-    count = delete_tracks(apple_ids)
+    deleted = delete_tracks_detailed(apple_ids)
+    if deleted is None:
+        log_event("remove_duplicates_failed", requested=len(apple_ids))
+        return 0
     for apple_id in apple_ids:
-        tracks_store.remove(apple_id)
-    return count
+        if apple_id in deleted:
+            tracks_store.remove(apple_id)
+    return len(deleted)
 
 
 def group_key(group: list[dict]) -> str:
     """Build canonical key for a duplicate group (sorted unique deezer_ids)."""
-    dz_ids = sorted({str(e.get("deezer_id", 0)) for e in group})
+    dz_ids = sorted({str(entry.get("deezer_id", 0)) for entry in group})
     return ",".join(dz_ids)
 
 
@@ -97,6 +104,7 @@ def find_playlist_internal_duplicates(tracks_store: Tracks) -> list[dict]:
 
     Returns one entry per affected playlist:
         {
+            "playlist_pid": str,
             "playlist_name": str,
             "parent": str,
             "ordered_ids": [original ids in order],
@@ -108,13 +116,12 @@ def find_playlist_internal_duplicates(tracks_store: Tracks) -> list[dict]:
     Metadata is best-effort: title/artist come from tracks_store; fallback
     to empty strings when the apple_id is unknown to the store.
     """
-    playlists = list_playlists_with_tracks()
     groups: list[dict] = []
-    for name, parent, ordered_ids in playlists:
+    for playlist_pid, name, parent, ordered_ids in read_playlists() or []:
         counts: dict[str, int] = {}
         for apple_id in ordered_ids:
             counts[apple_id] = counts.get(apple_id, 0) + 1
-        dupes = [(aid, n) for aid, n in counts.items() if n >= 2]
+        dupes = [(apple_id, count) for apple_id, count in counts.items() if count >= 2]
         if not dupes:
             continue
         duplicates: list[dict] = []
@@ -130,6 +137,7 @@ def find_playlist_internal_duplicates(tracks_store: Tracks) -> list[dict]:
             )
         groups.append(
             {
+                "playlist_pid": playlist_pid,
                 "playlist_name": name,
                 "parent": parent,
                 "ordered_ids": list(ordered_ids),
@@ -142,23 +150,47 @@ def find_playlist_internal_duplicates(tracks_store: Tracks) -> list[dict]:
 def dedup_playlist(playlist_name: str, ordered_ids: list[str]) -> int:
     """Rebuild a playlist with each persistent_id kept only once (first occurrence).
 
-    Returns the number of occurrences removed (``0`` if no duplicate found).
+    The playlist is re-located by name AND current content, so a same-name
+    playlist is never touched; ambiguous or changed playlists are refused.
+    Returns the number of occurrences removed (``0`` if nothing was done).
     """
-    seen: set[str] = set()
-    unique_ids: list[str] = []
-    for apple_id in ordered_ids:
-        if apple_id in seen:
-            continue
-        seen.add(apple_id)
-        unique_ids.append(apple_id)
+    unique_ids = _first_occurrences(ordered_ids)
+    if len(unique_ids) == len(ordered_ids):
+        return 0
+    matches = [
+        info.pid
+        for info in read_playlists() or []
+        if info.name == playlist_name and info.track_ids == ordered_ids
+    ]
+    if len(matches) != 1:
+        log_event("dedup_playlist_refused", playlist=playlist_name, matches=len(matches))
+        return 0
+    return dedup_playlist_by_pid(matches[0], ordered_ids)
+
+
+def dedup_playlist_by_pid(playlist_pid: str, ordered_ids: list[str]) -> int:
+    """Same as ``dedup_playlist`` for a playlist known by persistent ID."""
+    unique_ids = _first_occurrences(ordered_ids)
     removed = len(ordered_ids) - len(unique_ids)
     if removed == 0:
         return 0
-    rebuild_playlist(playlist_name, unique_ids)
+    if not rebuild_playlist_by_pid(playlist_pid, unique_ids):
+        return 0
     return removed
 
 
 # ── Private Functions ────────────────────────────────────────────────────────
+
+
+def _first_occurrences(ordered_ids: list[str]) -> list[str]:
+    """Drop repeated ids, keeping the first occurrence (order preserved)."""
+    seen: set[str] = set()
+    unique_ids: list[str] = []
+    for apple_id in ordered_ids:
+        if apple_id not in seen:
+            seen.add(apple_id)
+            unique_ids.append(apple_id)
+    return unique_ids
 
 
 def _merge_by_isrc(groups: dict[str, list[dict]]) -> None:
@@ -256,6 +288,6 @@ def _merge_by_near_title_artist(groups: dict[str, list[dict]]) -> None:
 
 def _isrc_conflict(group_a: list[dict], group_b: list[dict]) -> bool:
     """Return True if both groups have ISRCs and none overlap."""
-    isrcs_a = {(e.get("isrc") or "").upper() for e in group_a} - {""}
-    isrcs_b = {(e.get("isrc") or "").upper() for e in group_b} - {""}
+    isrcs_a = {(entry.get("isrc") or "").upper() for entry in group_a} - {""}
+    isrcs_b = {(entry.get("isrc") or "").upper() for entry in group_b} - {""}
     return bool(isrcs_a and isrcs_b and not (isrcs_a & isrcs_b))

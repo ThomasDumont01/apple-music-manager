@@ -4,9 +4,27 @@ from typing import TYPE_CHECKING
 
 from textual import work
 
-from music_manager.ui.render import render_help, render_sub_header
-from music_manager.ui.styles import CHECK
-from music_manager.ui.text import HELP_BACK
+from music_manager.ui.render import progress, stack, status, tool_header
+from music_manager.ui.text import (
+    ALBUM_COUNT,
+    FIX_EXPLICIT_RUNNING,
+    FIX_NO_IDENTIFIED,
+    FIX_SCANNING,
+    FIX_TITLE,
+    FIX_UP_TO_DATE,
+    HELP_BACK,
+    HELP_FIX,
+    HELP_FIX_COVER,
+    HELP_WORKING,
+    RESET_COVERS_ALBUMS_FAILED,
+    RESET_COVERS_DONE,
+    RESET_COVERS_FAILED,
+    RESET_COVERS_RUNNING,
+    RESET_COVERS_SKIPPED,
+    RESET_COVERS_TITLE,
+    plural,
+    track_count,
+)
 
 if TYPE_CHECKING:
     from music_manager.ui.screens._protocol import MenuScreenProto
@@ -21,36 +39,16 @@ class FixMetadataMixin(_MixinBase):
 
     def _start_reset_all_covers(self) -> None:
         """Refresh all covers linked to a known Deezer album."""
-        from music_manager.ui.text import (  # noqa: PLC0415
-            RESET_COVERS_RUNNING,
-            RESET_COVERS_TITLE,
-        )
-
         self._return_to = "tools"
         self._view = "resetting_covers"
-        self._set_header(render_sub_header(RESET_COVERS_TITLE))
-        self._set_body(render_help(f"\n  {RESET_COVERS_RUNNING}", with_newline=False))
-        self._set_help("")
+        self._set_header(lambda: tool_header(RESET_COVERS_TITLE))
+        self._set_body(lambda: status("busy", RESET_COVERS_RUNNING))
+        self._set_help(HELP_WORKING)
         self._reset_all_covers()
 
     def _render_reset_covers_progress(self, current: int, total: int, album: str) -> None:
         """Show progress while the bulk cover update runs."""
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.styles import BLUE  # noqa: PLC0415
-        from music_manager.ui.text import RESET_COVERS_RUNNING  # noqa: PLC0415
-
-        pct = current / total if total else 0
-        bar_width = 30
-        filled = int(bar_width * pct)
-        bar = "█" * filled + "░" * (bar_width - filled)
-        body = RichText()
-        body.append(f"\n  {RESET_COVERS_RUNNING}  ", style="dim")
-        body.append(f"[{bar}]", style=f"bold {BLUE}")
-        body.append(f"  {current}/{total}\n", style="dim")
-        if album:
-            body.append(f"  {album}\n", style="dim")
-        self._set_body(body)
+        self._set_body(lambda: progress(RESET_COVERS_RUNNING, current, total, sub=album))
 
     @work(thread=True)
     def _reset_all_covers(self) -> None:
@@ -76,66 +74,38 @@ class FixMetadataMixin(_MixinBase):
 
     def _show_reset_covers_summary(self, result: object) -> None:
         """Display the bulk-cover outcome."""
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.text import RESET_COVERS_TITLE  # noqa: PLC0415
-
         self._view = "summary"
-        self._set_header(render_sub_header(RESET_COVERS_TITLE))
-        body = RichText()
+        self._set_header(lambda: tool_header(RESET_COVERS_TITLE))
         if result is None:
-            body.append("\n  Impossible de mettre à jour les pochettes.\n", style="red")
+            self._set_body(lambda: status("error", RESET_COVERS_FAILED))
         else:
-            albums_updated = result.albums_updated  # type: ignore[attr-defined]
-            tracks_updated = result.tracks_updated  # type: ignore[attr-defined]
-            tracks_skipped = result.tracks_skipped  # type: ignore[attr-defined]
             albums_failed = result.albums_failed  # type: ignore[attr-defined]
-            body.append(f"\n  {CHECK}  ", style="green")
-            body.append(
-                f"{tracks_updated} piste(s), {albums_updated} album(s) mis à jour\n"
+            tracks_skipped = result.tracks_skipped  # type: ignore[attr-defined]
+            done = RESET_COVERS_DONE.format(
+                tracks=track_count(result.tracks_updated),  # type: ignore[attr-defined]
+                albums=plural(result.albums_updated, ALBUM_COUNT),  # type: ignore[attr-defined]
             )
+            lines = [status("warning" if albums_failed else "success", done)]
             if tracks_skipped:
-                body.append(
-                    f"  {tracks_skipped} piste(s) sans album Deezer ignorée(s)\n",
-                    style="dim",
-                )
+                lines.append(status("skip", plural(tracks_skipped, RESET_COVERS_SKIPPED)))
             if albums_failed:
-                body.append(
-                    f"  {albums_failed} album(s) sans pochette disponible ou en échec\n",
-                    style="yellow",
-                )
-        self._set_body(body)
-        self._set_help(HELP_BACK, with_newline=False)
+                lines.append(status("warning", plural(albums_failed, RESET_COVERS_ALBUMS_FAILED)))
+            self._set_body(lambda: stack(*lines))
+        self._set_help(HELP_BACK)
 
     def _start_fix_metadata(self) -> None:
         """Launch fix-metadata: scan divergences in background."""
-        from music_manager.ui.text import FIX_SCANNING, FIX_TITLE  # noqa: PLC0415
-
         self._return_to = "tools"
         self._view = "fixing_scan"
         self._fix_explicit_queue = []
-        self._set_header(render_sub_header(FIX_TITLE))
-        self._set_body(render_help(f"\n  {FIX_SCANNING}", with_newline=False))
-        self._set_help("")
+        self._set_header(lambda: tool_header(FIX_TITLE))
+        self._set_body(lambda: status("busy", FIX_SCANNING))
+        self._set_help(HELP_WORKING)
         self._scan_divergences()
 
     def _fix_render_fetch(self, current: int, total: int) -> None:
         """Show progress for uncached album fetches."""
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.styles import BLUE  # noqa: PLC0415
-        from music_manager.ui.text import FIX_SCANNING  # noqa: PLC0415
-
-        pct = current / total if total else 0
-        bar_width = 30
-        filled = int(bar_width * pct)
-        bar = "█" * filled + "░" * (bar_width - filled)
-
-        body = RichText()
-        body.append(f"\n  {FIX_SCANNING}  ", style="dim")
-        body.append(f"[{bar}]", style=f"bold {BLUE}")
-        body.append(f"  {current}/{total}", style="dim")
-        self._set_body(body)
+        self._set_body(lambda: progress(FIX_SCANNING, current, total))
 
     @work(thread=True)
     def _scan_divergences(self) -> None:
@@ -168,23 +138,18 @@ class FixMetadataMixin(_MixinBase):
 
     def _on_divergences_found(self, album_divs: list) -> None:
         """Divergences scan complete."""
-        from music_manager.ui.text import FIX_NO_IDENTIFIED, FIX_UP_TO_DATE  # noqa: PLC0415
-
         if not album_divs:
-            from rich.text import Text as RichText  # noqa: PLC0415
-
             has_identified = (
                 any(e.get("deezer_id") for e in self._tracks_store.all().values())
                 if self._tracks_store
                 else False
             )
-            msg = FIX_UP_TO_DATE if has_identified else FIX_NO_IDENTIFIED
-            body = RichText()
-            body.append(f"\n  {CHECK}  ", style="green")
-            body.append(f"{msg}\n")
-            self._set_body(body)
+            if has_identified:
+                self._set_body(lambda: status("success", FIX_UP_TO_DATE))
+            else:
+                self._set_body(lambda: status("skip", FIX_NO_IDENTIFIED))
             self._view = "summary"
-            self._set_help(HELP_BACK, with_newline=False)
+            self._set_help(HELP_BACK)
             return
 
         self._fix_albums = album_divs
@@ -227,7 +192,7 @@ class FixMetadataMixin(_MixinBase):
         num_divs = len(divs_labels)
 
         self._set_header(
-            render_fix_header(
+            lambda: render_fix_header(
                 album_div.album_title,
                 album_div.artist,
                 album_div.track_count,
@@ -235,12 +200,11 @@ class FixMetadataMixin(_MixinBase):
                 total=len(self._fix_albums),
             )
         )
-        self._set_body(render_fix_body(divs_labels, self._fix_actions, self._fix_cursor, num_divs))
+        self._set_body(
+            lambda: render_fix_body(divs_labels, self._fix_actions, self._fix_cursor, num_divs)
+        )
         has_cover = any(d.field_name == "cover" for d in album_div.divergences)
-        help_text = "↑↓  naviguer    espace  cocher/décocher    ⏎  appliquer"
-        if has_cover:
-            help_text += "    p  pochette"
-        self._set_help(help_text)
+        self._set_help(HELP_FIX_COVER if has_cover else HELP_FIX)
         self.focus()
 
     def _fix_move(self, direction: int) -> None:
@@ -286,7 +250,9 @@ class FixMetadataMixin(_MixinBase):
             )
 
         self._set_body(
-            render_fix_body(divs_labels, self._fix_actions, self._fix_cursor, len(divs_labels)),
+            lambda: render_fix_body(
+                divs_labels, self._fix_actions, self._fix_cursor, len(divs_labels)
+            ),
         )
 
     @work(thread=True)
@@ -370,22 +336,9 @@ class FixMetadataMixin(_MixinBase):
 
     def _fix_render_explicit_progress(self, current: int, total: int) -> None:
         """Show progress bar during explicit tag updates."""
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.styles import BLUE  # noqa: PLC0415
-
-        pct = current / total if total else 0
-        bar_width = 30
-        filled = int(bar_width * pct)
-        bar = "█" * filled + "░" * (bar_width - filled)
-
-        self._set_header(render_sub_header("Corriger les métadonnées"))
-        body = RichText()
-        body.append("\n  Conversion explicit...  ", style="dim")
-        body.append(f"[{bar}]", style=f"bold {BLUE}")
-        body.append(f"  {current}/{total}", style="dim")
-        self._set_body(body)
-        self._set_help("")
+        self._set_header(lambda: tool_header(FIX_TITLE))
+        self._set_body(lambda: progress(FIX_EXPLICIT_RUNNING, current, total))
+        self._set_help(HELP_WORKING)
 
     def _on_fix_applied(self) -> None:
         """Fix corrections applied — advance to next album."""
@@ -457,16 +410,15 @@ class FixMetadataMixin(_MixinBase):
         """Show fix-metadata summary."""
         from music_manager.core.logger import log_event  # noqa: PLC0415
         from music_manager.ui.render import render_fix_summary  # noqa: PLC0415
-        from music_manager.ui.text import FIX_TITLE  # noqa: PLC0415
 
         log_event("fix_metadata_complete", **self._fix_result)
         self._view = "summary"
-        self._set_header(render_sub_header(FIX_TITLE))
+        self._set_header(lambda: tool_header(FIX_TITLE))
         self._set_body(
-            render_fix_summary(
+            lambda: render_fix_summary(
                 self._fix_result["corrected"],
                 self._fix_result["up_to_date"],
                 self._fix_result["skipped"],
             )
         )
-        self._set_help(HELP_BACK, with_newline=False)
+        self._set_help(HELP_BACK)

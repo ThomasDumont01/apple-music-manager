@@ -67,3 +67,11 @@ class View(Enum):
     MERGING_SCAN = "merging_scan"
     MERGING = "merging"
     MERGING_PROGRESS = "merging_progress"
+
+    # Découverte
+    DISCOVERY_LOADING = "discovery_loading"
+    DISCOVERY_PREVIEW = "discovery_preview"
+    DISCOVERY_BLOCKED = "discovery_blocked"
+    DISCOVERY_RUNNING = "discovery_running"
+    DISCOVERY_SUMMARY = "discovery_summary"
+    DISCOVERY_SETTINGS = "discovery_settings"

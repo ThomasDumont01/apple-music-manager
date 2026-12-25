@@ -1,0 +1,24 @@
+{
+ "data": [
+  {
+   "id": 6404,
+   "name": "Justice",
+   "nb_fan": 825279,
+   "type": "artist"
+  },
+  {
+   "id": 2049,
+   "name": "Cassius",
+   "nb_fan": 136994,
+   "type": "artist"
+  },
+  {
+   "id": 76,
+   "name": "Fatboy Slim",
+   "nb_fan": 1253653,
+   "type": "artist"
+  }
+ ],
+ "total": 20,
+ "next": "https://api.deezer.com/artist/27/related?limit=3&index=3"
+}

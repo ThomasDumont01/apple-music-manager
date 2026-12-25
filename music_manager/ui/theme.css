@@ -1,6 +1,9 @@
-/* Music Manager — terminal background passthrough via textual-ansi theme. */
+/* Music Manager — shared layout. Terminal background is kept (ansi theme). */
+/* Colors live in ui/styles.py (Rich styles); this file only does layout. */
 
 Screen {
+    layout: vertical;
+    overflow-y: auto;
     scrollbar-size: 0 0;
 }
 
@@ -8,13 +11,38 @@ ScrollableContainer {
     scrollbar-size: 0 0;
 }
 
+/* Keep padding-left in sync with styles.SCREEN_PADDING */
 #menu-content {
     width: 100%;
     height: 100%;
-    padding: 2 0 0 4;
+    padding: 1 0 0 4;
 }
 
 #menu-header {
     margin: 0 0 1 0;
 }
 
+#menu-scroll {
+    height: auto;
+}
+
+#menu-help {
+    margin: 1 0 0 0;
+}
+
+/* Inline inputs: no border, no background, aligned on the row gutter. */
+#menu-input,
+#menu-search-input {
+    padding: 0;
+    height: 1;
+    border: none;
+    background: transparent;
+}
+
+#menu-input {
+    margin: 1 0 0 2;
+}
+
+#menu-search-input {
+    margin: 0 0 1 2;
+}

@@ -219,3 +219,34 @@ def test_save_refusals_merges_existing(tmp_path: Path) -> None:
     prefs = load_json(prefs_path)
     assert prefs["refusals"]["A1:title"] == "Old"  # preserved
     assert prefs["refusals"]["A2:artist"] == "Y"  # added
+
+
+@patch(f"{_PATCH}.set_artwork_batch", side_effect=RuntimeError("Music crashed"))
+@patch(f"{_PATCH}.write_cover")
+@patch("music_manager.services.resolver.download_cover_file")
+def test_apply_cover_temp_folder_always_removed(
+    mock_dl, mock_write, mock_art, tmp_path: Path
+) -> None:
+    """Regression: mkdtemp() folders were never deleted (one leak per cover fix)."""
+    seen_dirs: list[str] = []
+
+    def _download(url: str, folder: str, name: str) -> str:
+        seen_dirs.append(folder)
+        cover = Path(folder) / f"{name}.jpg"
+        cover.write_bytes(b"\xff\xd8\xff")
+        return str(cover)
+
+    mock_dl.side_effect = _download
+    tracks = Tracks(str(tmp_path / "t.json"))
+    tracks.add("A1", {"title": "S"})
+
+    count, _ = apply_corrections(
+        [Divergence("A1", "cover", "", "https://cover.jpg")],
+        tracks,
+        cover_url="https://cover.jpg",
+        cover_entries=["A1"],
+    )
+
+    assert count == 0  # artwork failed → not counted
+    assert len(seen_dirs) == 1
+    assert not Path(seen_dirs[0]).exists()

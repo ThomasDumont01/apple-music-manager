@@ -181,7 +181,7 @@ def test_export_playlist_creates_csv(tmp_path: Path) -> None:
         {"title": "Song B", "artist": "Art B", "album": "Al B"},
     ]
     path = str(tmp_path / "export.csv")
-    count = export_playlist(tracks, path)
+    count, _path = export_playlist(tracks, path)
     assert count == 2
     assert os.path.isfile(path)
 
@@ -195,7 +195,7 @@ def test_export_playlist_creates_csv(tmp_path: Path) -> None:
 def test_export_playlist_empty(tmp_path: Path) -> None:
     """Empty track list → empty CSV."""
     path = str(tmp_path / "empty.csv")
-    count = export_playlist([], path)
+    count, _path = export_playlist([], path)
     assert count == 0
 
 
@@ -303,14 +303,15 @@ def test_write_isrc_detects_m4a_format(tmp_path: Path) -> None:
         mock_tags = MagicMock()
         mock_mutagen.File.return_value = mock_tags
 
-        result = write_isrc(str(tmp_path / "song.m4a"), "GBUM71029604")
+        song = tmp_path / "song.m4a"
+        song.write_bytes(b"\x00")  # write_isrc refuses a missing file
+        result = write_isrc(str(song), "GBUM71029604")
 
-        if result:
-            # Should use M4A key
-            call_args = mock_tags.__setitem__.call_args
-            assert call_args is not None
-            key = call_args[0][0]
-            assert key == "----:com.apple.iTunes:ISRC"
+        assert result is True
+        mock_tags.__setitem__.assert_called_once_with(
+            "----:com.apple.iTunes:ISRC", [b"GBUM71029604"]
+        )
+        mock_tags.save.assert_called_once()
 
 
 def test_write_isrc_detects_mp3_format(tmp_path: Path) -> None:
@@ -323,8 +324,13 @@ def test_write_isrc_detects_mp3_format(tmp_path: Path) -> None:
         mock_tags = MagicMock()
         mock_mutagen.File.return_value = mock_tags
 
-        result = write_isrc(str(tmp_path / "song.mp3"), "GBUM71029604")
+        song = tmp_path / "song.mp3"
+        song.write_bytes(b"\x00")  # write_isrc refuses a missing file
+        result = write_isrc(str(song), "GBUM71029604")
 
-        if result:
-            # MP3 uses tags.tags.add(TSRC(...)) instead of tags[key] = value
-            mock_tags.tags.add.assert_called_once()
+        assert result is True
+        # MP3 uses tags.tags.add(TSRC(...)) instead of tags[key] = value
+        mock_tags.tags.add.assert_called_once()
+        frame = mock_tags.tags.add.call_args[0][0]
+        assert frame.text == ["GBUM71029604"]
+        mock_tags.__setitem__.assert_not_called()

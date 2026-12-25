@@ -2,6 +2,7 @@
 
 from music_manager.core.models import PendingTrack
 from music_manager.ui.render import (
+    hints,
     pad_to,
     render_album_merges,
     render_batch_decision,
@@ -12,7 +13,6 @@ from music_manager.ui.render import (
     render_fix_body,
     render_fix_header,
     render_fix_summary,
-    render_help,
     render_import_body,
     render_import_header,
     render_import_line,
@@ -42,17 +42,10 @@ def test_pad_to_positive_spacing() -> None:
     assert len(result) >= 1
 
 
-def test_render_help_with_newline() -> None:
-    """render_help with newline prepends newline."""
-    txt = render_help("help text", with_newline=True)
-    assert str(txt).startswith("\n")
-    assert "help text" in str(txt)
-
-
-def test_render_help_without_newline() -> None:
-    """render_help without newline."""
-    txt = render_help("help", with_newline=False)
-    assert not str(txt).startswith("\n")
+def test_hints_joins_pairs() -> None:
+    """hints renders key label pairs separated by a dot, no leading newline."""
+    txt = hints((("↑↓", "naviguer"), ("esc", "retour")))
+    assert str(txt) == "↑↓ naviguer  ·  esc retour"
 
 
 # ── Headers ──────────────────────────────────────────────────────────────
@@ -168,7 +161,7 @@ def test_render_batch_decision() -> None:
     txt = render_batch_decision(0)
     plain = str(txt)
     assert "Tout accepter" in plain
-    assert "Tout rejeter" in plain
+    assert "Garder pour plus tard" in plain
 
 
 # ── Fix metadata ─────────────────────────────────────────────────────────
@@ -192,7 +185,7 @@ def test_render_fix_body() -> None:
     assert "Genre" in plain
     assert "Pop" in plain
     assert "Rock" in plain
-    assert "[x]" in plain
+    assert "[✓]" in plain
     assert "[ ]" in plain
 
 
@@ -407,7 +400,7 @@ def test_render_complete_albums() -> None:
     txt = render_complete_albums(albums, [True, False], 0, ["Compléter", "Retour"])
     plain = str(txt)
     assert "Album A" in plain
-    assert "[x]" in plain
+    assert "[✓]" in plain
     assert "[ ]" in plain
     assert "5/12" in plain
     assert "Compléter" in plain
@@ -429,3 +422,22 @@ def test_render_complete_summary_none() -> None:
 
     txt = render_complete_summary(0, 0)
     assert "Aucune piste" in str(txt)
+
+
+def test_discovery_progress_cancelling_during_apple_import_says_so() -> None:
+    """Cancel while Apple Music imports: say what the stop waits for."""
+    from music_manager.ui.render import render_discovery_progress  # noqa: PLC0415
+    from music_manager.ui.text import APPLE_IMPORT_FINISHING, DISCOVERY_CANCELLING  # noqa: PLC0415
+
+    busy = {"phase": "import", "total": 3, "current": 1, "import_phase": "importing_apple"}
+    text = render_discovery_progress(busy, cancelling=True, waiting="").plain
+    assert APPLE_IMPORT_FINISHING in text
+    assert DISCOVERY_CANCELLING not in text
+
+    idle = {**busy, "import_phase": ""}
+    text = render_discovery_progress(idle, cancelling=True, waiting="").plain
+    assert DISCOVERY_CANCELLING in text
+    assert (
+        APPLE_IMPORT_FINISHING
+        not in render_discovery_progress(busy, cancelling=False, waiting="").plain
+    )

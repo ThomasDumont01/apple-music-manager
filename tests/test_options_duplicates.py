@@ -13,7 +13,16 @@ from music_manager.options.find_duplicates import (
     load_ignored,
     remove_duplicates,
 )
+from music_manager.services.apple import PlaylistInfo
 from music_manager.services.tracks import Tracks
+
+_PID1 = "1111111111111111"
+_PID2 = "2222222222222222"
+
+
+def _pl(name: str, parent: str, ids: list[str], pid: str = _PID1) -> PlaylistInfo:
+    return PlaylistInfo(pid, name, parent, ids)
+
 
 # ── Filtering ──────────────────────────────────────────────────────────────
 
@@ -270,10 +279,12 @@ def test_best_version_duration_none() -> None:
 
 # ── remove_duplicates ─────────────────────────────────────────────────────
 
+_DEL = "music_manager.options.find_duplicates.delete_tracks_detailed"
 
-@patch("music_manager.options.find_duplicates.delete_tracks", return_value=2)
+
+@patch(_DEL, return_value={"A1", "A2"})
 def test_remove_duplicates_deletes_from_store_and_apple(mock_delete, tmp_path: Path) -> None:
-    """Removes tracks from store and calls delete_tracks."""
+    """Removes tracks from store and Apple Music."""
     store = Tracks(str(tmp_path / "tracks.json"))
     store.add("A1", {"title": "Song", "artist": "Art", "deezer_id": 123})
     store.add("A2", {"title": "Song", "artist": "Art", "deezer_id": 123})
@@ -288,15 +299,14 @@ def test_remove_duplicates_deletes_from_store_and_apple(mock_delete, tmp_path: P
     assert store.get_by_apple_id("A3") is not None
 
 
-@patch("music_manager.options.find_duplicates.delete_tracks", return_value=0)
+@patch(_DEL, return_value=set())
 def test_remove_duplicates_nonexistent_no_crash(mock_delete, tmp_path: Path) -> None:
-    """Removing nonexistent apple_ids does not crash."""
     store = Tracks(str(tmp_path / "tracks.json"))
     count = remove_duplicates(["NOPE"], store)
     assert count == 0
 
 
-@patch("music_manager.options.find_duplicates.delete_tracks", return_value=1)
+@patch(_DEL, return_value={"A1"})
 def test_remove_duplicates_cleans_indexes(mock_delete, tmp_path: Path) -> None:
     """After removal, ISRC and title+artist indexes are cleaned."""
     store = Tracks(str(tmp_path / "tracks.json"))
@@ -305,8 +315,34 @@ def test_remove_duplicates_cleans_indexes(mock_delete, tmp_path: Path) -> None:
 
     remove_duplicates(["A1"], store)
 
-    assert store.get_by_isrc("X1") is not None  # A2 still indexed
+    entry = store.get_by_isrc("X1")
+    assert entry is not None  # A2 still indexed
     assert store.get_by_apple_id("A1") is None
+    assert store.key_for_isrc("X1") == "A2"
+
+
+@patch(_DEL, return_value=None)
+def test_remove_duplicates_apple_failure_keeps_store(mock_delete, tmp_path: Path) -> None:
+    """Security: AppleScript failure → nothing removed from the store."""
+    store = Tracks(str(tmp_path / "tracks.json"))
+    store.add("A1", {"title": "Song", "isrc": "X1"})
+    store.add("A2", {"title": "Song", "isrc": "X1"})
+
+    assert remove_duplicates(["A1", "A2"], store) == 0
+    assert set(store.all()) == {"A1", "A2"}
+
+
+@patch(_DEL, return_value={"A2"})
+def test_remove_duplicates_partial_keeps_undeleted(mock_delete, tmp_path: Path) -> None:
+    """Security: only ids Apple Music actually deleted leave the store."""
+    store = Tracks(str(tmp_path / "tracks.json"))
+    store.add("A1", {"title": "Song", "isrc": "X1"})
+    store.add("A2", {"title": "Song", "isrc": "X1"})
+    store.add("A3", {"title": "Song", "isrc": "X1"})
+
+    assert remove_duplicates(["A1", "A2"], store) == 1
+    assert set(store.all()) == {"A1", "A3"}
+    assert store.key_for_isrc("X1") == "A3"
 
 
 # ── group_key ──────────────────────────────────────────────────────────────
@@ -374,7 +410,7 @@ def test_load_ignored_empty(tmp_path: Path) -> None:
 # ── find_playlist_internal_duplicates ────────────────────────────────────────
 
 
-@patch("music_manager.options.find_duplicates.list_playlists_with_tracks", return_value=[])
+@patch("music_manager.options.find_duplicates.read_playlists", return_value=[])
 def test_pl_dupes_no_playlist(_mock, tmp_path: Path) -> None:
     """No playlist → empty."""
     store = Tracks(str(tmp_path / "tracks.json"))
@@ -382,8 +418,8 @@ def test_pl_dupes_no_playlist(_mock, tmp_path: Path) -> None:
 
 
 @patch(
-    "music_manager.options.find_duplicates.list_playlists_with_tracks",
-    return_value=[("My Mix", "", ["A1", "A2", "A3"])],
+    "music_manager.options.find_duplicates.read_playlists",
+    return_value=[_pl("My Mix", "", ["A1", "A2", "A3"])],
 )
 def test_pl_dupes_playlist_without_dupes(_mock, tmp_path: Path) -> None:
     """Playlist with all unique ids → not reported."""
@@ -392,8 +428,8 @@ def test_pl_dupes_playlist_without_dupes(_mock, tmp_path: Path) -> None:
 
 
 @patch(
-    "music_manager.options.find_duplicates.list_playlists_with_tracks",
-    return_value=[("My Mix", "", ["A1", "A2", "A1"])],
+    "music_manager.options.find_duplicates.read_playlists",
+    return_value=[_pl("My Mix", "", ["A1", "A2", "A1"])],
 )
 def test_pl_dupes_single_duplicate(_mock, tmp_path: Path) -> None:
     """Same persistent_id 2× → group with count=2."""
@@ -411,8 +447,8 @@ def test_pl_dupes_single_duplicate(_mock, tmp_path: Path) -> None:
 
 
 @patch(
-    "music_manager.options.find_duplicates.list_playlists_with_tracks",
-    return_value=[("Mix", "", ["A1", "A1", "A1"])],
+    "music_manager.options.find_duplicates.read_playlists",
+    return_value=[_pl("Mix", "", ["A1", "A1", "A1"])],
 )
 def test_pl_dupes_triple(_mock, tmp_path: Path) -> None:
     """Same id 3× → count=3."""
@@ -423,11 +459,11 @@ def test_pl_dupes_triple(_mock, tmp_path: Path) -> None:
 
 
 @patch(
-    "music_manager.options.find_duplicates.list_playlists_with_tracks",
+    "music_manager.options.find_duplicates.read_playlists",
     return_value=[
-        ("Mix 1", "", ["A1", "A1"]),
-        ("Mix 2", "Folder", ["B1", "B2", "B1"]),
-        ("Clean", "", ["C1", "C2"]),
+        _pl("Mix 1", "", ["A1", "A1"]),
+        _pl("Mix 2", "Folder", ["B1", "B2", "B1"]),
+        _pl("Clean", "", ["C1", "C2"]),
     ],
 )
 def test_pl_dupes_multiple_playlists(_mock, tmp_path: Path) -> None:
@@ -443,8 +479,8 @@ def test_pl_dupes_multiple_playlists(_mock, tmp_path: Path) -> None:
 
 
 @patch(
-    "music_manager.options.find_duplicates.list_playlists_with_tracks",
-    return_value=[("Mix", "", ["UNKNOWN", "UNKNOWN"])],
+    "music_manager.options.find_duplicates.read_playlists",
+    return_value=[_pl("Mix", "", ["UNKNOWN", "UNKNOWN"])],
 )
 def test_pl_dupes_metadata_fallback(_mock, tmp_path: Path) -> None:
     """Missing apple_id in store → entry with empty title/artist (no crash)."""
@@ -456,8 +492,8 @@ def test_pl_dupes_metadata_fallback(_mock, tmp_path: Path) -> None:
 
 
 @patch(
-    "music_manager.options.find_duplicates.list_playlists_with_tracks",
-    return_value=[("Mix", "", ["A1", "B1", "A1", "B1", "C1"])],
+    "music_manager.options.find_duplicates.read_playlists",
+    return_value=[_pl("Mix", "", ["A1", "B1", "A1", "B1", "C1"])],
 )
 def test_pl_dupes_two_duplicates_in_same_playlist(_mock, tmp_path: Path) -> None:
     """Two different ids each duplicated → both reported in one group."""
@@ -470,33 +506,71 @@ def test_pl_dupes_two_duplicates_in_same_playlist(_mock, tmp_path: Path) -> None
 
 # ── dedup_playlist ─────────────────────────────────────────────────────────
 
+_FD = "music_manager.options.find_duplicates"
 
-@patch("music_manager.options.find_duplicates.rebuild_playlist")
-def test_dedup_playlist_preserves_order(mock_rebuild) -> None:
-    """[A, B, A, C, B] → [A, B, C], returns 2."""
-    removed = dedup_playlist("Mix", ["A", "B", "A", "C", "B"])
+
+@patch(f"{_FD}.rebuild_playlist_by_pid", return_value=True)
+@patch(f"{_FD}.read_playlists")
+def test_dedup_playlist_preserves_order(mock_read, mock_rebuild) -> None:
+    """[A, B, A, C, B] → [A, B, C], returns 2, rebuilt by persistent ID."""
+    ordered = ["A", "B", "A", "C", "B"]
+    mock_read.return_value = [_pl("Mix", "", ordered)]
+    removed = dedup_playlist("Mix", ordered)
     assert removed == 2
-    mock_rebuild.assert_called_once_with("Mix", ["A", "B", "C"])
+    mock_rebuild.assert_called_once_with(_PID1, ["A", "B", "C"])
 
 
-@patch("music_manager.options.find_duplicates.rebuild_playlist")
-def test_dedup_playlist_no_dupes_noop(mock_rebuild) -> None:
-    """No duplicates → 0 returned, rebuild NOT called."""
-    removed = dedup_playlist("Mix", ["A", "B", "C"])
-    assert removed == 0
+@patch(f"{_FD}.rebuild_playlist_by_pid", return_value=True)
+@patch(f"{_FD}.read_playlists")
+def test_dedup_playlist_same_name_picks_matching_content(mock_read, mock_rebuild) -> None:
+    """Security: two playlists named "Mix" → only the one with these ids is touched."""
+    mock_read.return_value = [
+        _pl("Mix", "", ["X", "Y"], pid=_PID1),
+        _pl("Mix", "Folder", ["A", "A"], pid=_PID2),
+    ]
+    assert dedup_playlist("Mix", ["A", "A"]) == 1
+    mock_rebuild.assert_called_once_with(_PID2, ["A"])
+
+
+@patch(f"{_FD}.rebuild_playlist_by_pid", return_value=True)
+@patch(f"{_FD}.read_playlists")
+def test_dedup_playlist_ambiguous_or_changed_refused(mock_read, mock_rebuild) -> None:
+    """Ambiguous (2 identical) or vanished playlist → nothing rebuilt."""
+    mock_read.return_value = [_pl("Mix", "", ["A", "A"]), _pl("Mix", "", ["A", "A"], pid=_PID2)]
+    assert dedup_playlist("Mix", ["A", "A"]) == 0
+    mock_read.return_value = [_pl("Mix", "", ["A", "B", "A"])]
+    assert dedup_playlist("Mix", ["A", "A"]) == 0
+    mock_read.return_value = None
+    assert dedup_playlist("Mix", ["A", "A"]) == 0
     mock_rebuild.assert_not_called()
 
 
-@patch("music_manager.options.find_duplicates.rebuild_playlist")
-def test_dedup_playlist_empty(mock_rebuild) -> None:
-    """Empty list → 0, no rebuild."""
+@patch(f"{_FD}.rebuild_playlist_by_pid", return_value=False)
+@patch(f"{_FD}.read_playlists")
+def test_dedup_playlist_rebuild_failure_reports_zero(mock_read, mock_rebuild) -> None:
+    mock_read.return_value = [_pl("Mix", "", ["A", "A"])]
+    assert dedup_playlist("Mix", ["A", "A"]) == 0
+
+
+@patch(f"{_FD}.rebuild_playlist_by_pid", return_value=True)
+@patch(f"{_FD}.read_playlists")
+def test_dedup_playlist_no_dupes_noop(mock_read, mock_rebuild) -> None:
+    assert dedup_playlist("Mix", ["A", "B", "C"]) == 0
     assert dedup_playlist("Mix", []) == 0
+    mock_read.assert_not_called()
     mock_rebuild.assert_not_called()
 
 
-@patch("music_manager.options.find_duplicates.rebuild_playlist")
-def test_dedup_playlist_all_same(mock_rebuild) -> None:
-    """[A, A, A] → [A], removes 2."""
-    removed = dedup_playlist("Mix", ["A", "A", "A"])
-    assert removed == 2
-    mock_rebuild.assert_called_once_with("Mix", ["A"])
+@patch(f"{_FD}.rebuild_playlist_by_pid", return_value=True)
+def test_dedup_playlist_by_pid_all_same(mock_rebuild) -> None:
+    from music_manager.options.find_duplicates import dedup_playlist_by_pid  # noqa: PLC0415
+
+    assert dedup_playlist_by_pid(_PID1, ["A", "A", "A"]) == 2
+    mock_rebuild.assert_called_once_with(_PID1, ["A"])
+
+
+def test_find_playlist_internal_duplicates_exposes_pid(tmp_path: Path) -> None:
+    store = Tracks(str(tmp_path / "tracks.json"))
+    with patch(f"{_FD}.read_playlists", return_value=[_pl("Mix", "", ["A", "A"], pid=_PID2)]):
+        groups = find_playlist_internal_duplicates(store)
+    assert groups[0]["playlist_pid"] == _PID2

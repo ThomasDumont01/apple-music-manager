@@ -6,6 +6,7 @@ shared state (__init__), compose, rendering helpers, and action dispatchers.
 
 from music_manager.ui.screens._complete import CompleteMixin
 from music_manager.ui.screens._core import MenuScreenCore
+from music_manager.ui.screens._discovery import DiscoveryMixin
 from music_manager.ui.screens._duplicates import DuplicatesMixin
 from music_manager.ui.screens._export import ExportMixin
 from music_manager.ui.screens._fix_metadata import FixMetadataMixin
@@ -30,6 +31,7 @@ class MenuScreen(
     ExportMixin,
     MaintenanceMixin,
     PreviewMixin,
+    DiscoveryMixin,
     MenuScreenCore,
 ):
     """Single screen: menu + all features via mixins."""

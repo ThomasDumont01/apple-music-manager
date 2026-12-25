@@ -14,7 +14,6 @@ from music_manager.services.youtube import (
     ERROR_BLOCKED,
     DownloadError,
     _cleanup_partial,
-    _find_latest_m4a,
     _parse_output,
     download_track,
     extract_error,
@@ -200,13 +199,17 @@ def test_throttle_enforces_interval(mock_run: MagicMock, mock_log: MagicMock) ->
     """Consecutive searches must wait _MIN_SEARCH_INTERVAL."""
     mock_run.return_value = MagicMock(stdout=_make_candidate() + "\n", returncode=0)
 
-    with patch(f"{_PATCH}._MIN_SEARCH_INTERVAL", 0.5), patch(f"{_PATCH}._SEARCH_JITTER", 0):
-        start = time.monotonic()
+    waits: list[float] = []
+    with (
+        patch(f"{_PATCH}._MIN_SEARCH_INTERVAL", 0.5),
+        patch(f"{_PATCH}._SEARCH_JITTER", 0),
+        patch(f"{_PATCH}.time.sleep", side_effect=waits.append),  # no real wait
+    ):
         search_by_isrc("A1")
         search_by_isrc("A2")
-        elapsed = time.monotonic() - start
 
-    assert elapsed >= 0.45, f"Throttle not enforced: {elapsed:.2f}s"
+    assert waits, "Throttle not enforced: second search did not wait"
+    assert waits[-1] == pytest.approx(0.5, abs=0.05)
 
 
 @patch(f"{_PATCH}.log_event")
@@ -322,10 +325,13 @@ def test_callback_exception_swallowed(mock_run: MagicMock, mock_log: MagicMock) 
         raise ValueError("boom")
 
     set_rate_limit_callback(broken_cb)
-
-    with patch.multiple(_PATCH, **_NO_THROTTLE):
-        # Should not raise despite broken callback
-        search_by_isrc("FAIL1")
+    try:
+        with patch.multiple(_PATCH, **_NO_THROTTLE):
+            # Should not raise despite broken callback
+            assert search_by_isrc("FAIL1") == []
+    finally:
+        set_rate_limit_callback(None)
+    assert yt._consecutive_fails >= 1  # the failure itself was still recorded
 
 
 # ── Not found vs error distinction ────────────────────────────────────────
@@ -508,13 +514,13 @@ def test_throttle_jitter_varies_interval(mock_run: MagicMock, mock_log: MagicMoc
         patch(f"{_PATCH}.time.sleep", side_effect=_capture_sleep),
     ):
         for i in range(5):
-            yt._last_search_ts = time.monotonic() - 1  # force throttle
+            yt._last_search_ts = time.time() - 1  # force throttle (wall clock, like the code)
             search_by_isrc(f"T{i}")
 
-    if len(timestamps) >= 2:
-        # With ±3s jitter, not all waits should be identical
-        unique_waits = set(round(t, 2) for t in timestamps)
-        assert len(unique_waits) > 1, f"Jitter not working: all waits = {timestamps}"
+    assert len(timestamps) >= 2, f"throttle never waited: {timestamps}"
+    # With ±3s jitter, not all waits should be identical
+    unique_waits = {round(wait, 2) for wait in timestamps}
+    assert len(unique_waits) > 1, f"Jitter not working: all waits = {timestamps}"
 
 
 # ── _parse_output ─────────────────────────────────────────────────────────
@@ -550,28 +556,52 @@ def test_parse_output_empty() -> None:
 # ── download_track ────────────────────────────────────────────────────────
 
 
-@patch(f"{_PATCH}.subprocess.run")
-def test_download_success(mock_run: MagicMock, tmp_path: Path) -> None:
-    """Successful download returns filepath and duration."""
-    dl_file = str(tmp_path / "vid1.m4a")
-    (tmp_path / "vid1.m4a").write_text("audio")
+def _fake_ytdlp(filename: str = "vid1.m4a", print_path: bool = True, extra_files: int = 0):
+    """subprocess.run stand-in writing the audio into yt-dlp's --output dir."""
 
-    mock_run.return_value = MagicMock(
-        stdout=f"{dl_file}\n200\n",
-        returncode=0,
-        stderr="",
-    )
-    path, dur = download_track("https://yt/vid1", str(tmp_path))
-    assert path == dl_file
+    def run(cmd, **_kwargs):  # noqa: ANN001, ANN202
+        template = cmd[cmd.index("--output") + 1]
+        workdir = os.path.dirname(template)
+        target = os.path.join(workdir, filename)
+        with open(target, "w") as handle:
+            handle.write("audio")
+        for index in range(extra_files):
+            with open(os.path.join(workdir, f"extra{index}.m4a"), "w") as handle:
+                handle.write("x")
+        stdout = f"{target}\n200\n" if print_path else "/nonexistent/path.m4a\n200\n"
+        return MagicMock(stdout=stdout, returncode=0, stderr="")
+
+    return run
+
+
+def test_download_success(tmp_path: Path) -> None:
+    """Successful download returns a unique file in output_dir + duration."""
+    with patch(f"{_PATCH}.subprocess.run", side_effect=_fake_ytdlp()):
+        path, dur = download_track("https://yt/vid1", str(tmp_path))
+    assert os.path.dirname(path) == str(tmp_path)
+    assert os.path.basename(path).startswith("vid1")
+    assert path.endswith(".m4a")
+    assert open(path).read() == "audio"
     assert dur == 200
+    assert [entry for entry in os.listdir(tmp_path) if entry != os.path.basename(path)] == []
+
+
+def test_download_same_video_twice_never_collides(tmp_path: Path) -> None:
+    """Two workers downloading the same id get two distinct files."""
+    with patch(f"{_PATCH}.subprocess.run", side_effect=_fake_ytdlp()):
+        first, _ = download_track("https://yt/vid1", str(tmp_path))
+        second, _ = download_track("https://yt/vid1", str(tmp_path))
+    assert first != second
+    assert os.path.exists(first) and os.path.exists(second)
 
 
 @patch(f"{_PATCH}.subprocess.run")
 def test_download_nonzero_returncode_raises(mock_run: MagicMock, tmp_path: Path) -> None:
-    """Non-zero return code → RuntimeError."""
+    """Non-zero return code → RuntimeError, private workdir removed."""
     mock_run.return_value = MagicMock(returncode=1, stderr="error msg", stdout="")
     with pytest.raises(RuntimeError, match="yt-dlp error"):
         download_track("https://yt/vid1", str(tmp_path))
+    assert os.listdir(tmp_path) == []
 
 
 @patch(
@@ -582,21 +612,43 @@ def test_download_timeout_raises(mock_run: MagicMock, tmp_path: Path) -> None:
     """Subprocess timeout → RuntimeError."""
     with pytest.raises(RuntimeError, match="timeout"):
         download_track("https://yt/vid1", str(tmp_path))
+    assert os.listdir(tmp_path) == []
 
 
-@patch(f"{_PATCH}.subprocess.run")
-def test_download_fallback_to_latest_m4a(mock_run: MagicMock, tmp_path: Path) -> None:
-    """When printed path doesn't exist, falls back to latest .m4a."""
-    real_file = str(tmp_path / "actual.m4a")
-    (tmp_path / "actual.m4a").write_text("audio")
+def test_download_unprinted_path_uses_own_workdir_only(tmp_path: Path) -> None:
+    """Printed path missing → the single file in OUR private dir, never another's."""
+    (tmp_path / "other_worker.m4a").write_text("someone else")
+    with patch(
+        f"{_PATCH}.subprocess.run", side_effect=_fake_ytdlp("actual.m4a", print_path=False)
+    ):
+        path, _ = download_track("https://yt/vid1", str(tmp_path))
+    assert os.path.basename(path).startswith("actual")
+    assert (tmp_path / "other_worker.m4a").read_text() == "someone else"
 
-    mock_run.return_value = MagicMock(
-        stdout="/nonexistent/path.m4a\n200\n",
-        returncode=0,
-        stderr="",
-    )
-    path, _ = download_track("https://yt/vid1", str(tmp_path))
-    assert path == real_file
+
+def test_download_ambiguous_workdir_fails(tmp_path: Path) -> None:
+    """Security: several candidates and no printed path → fail, no guessing."""
+    with patch(
+        f"{_PATCH}.subprocess.run",
+        side_effect=_fake_ytdlp(print_path=False, extra_files=1),
+    ):
+        with pytest.raises(RuntimeError, match="not found"):
+            download_track("https://yt/vid1", str(tmp_path))
+    assert os.listdir(tmp_path) == []
+
+
+def test_download_printed_path_outside_workdir_rejected(tmp_path: Path) -> None:
+    """Security: a printed path outside our private dir is never returned."""
+    outside = tmp_path / "outside.m4a"
+    outside.write_text("not ours")
+
+    def run(cmd, **_kwargs):  # noqa: ANN001, ANN202
+        return MagicMock(stdout=f"{outside}\n200\n", returncode=0, stderr="")
+
+    with patch(f"{_PATCH}.subprocess.run", side_effect=run):
+        with pytest.raises(RuntimeError, match="not found"):
+            download_track("https://yt/vid1", str(tmp_path))
+    assert outside.read_text() == "not ours"
 
 
 @patch(f"{_PATCH}.subprocess.run")
@@ -624,26 +676,6 @@ def test_cleanup_partial_removes_part_files(tmp_path: Path) -> None:
     remaining = os.listdir(str(tmp_path))
     assert "keep.m4a" in remaining
     assert "song.part" not in remaining
-
-
-# ── _find_latest_m4a ─────────────────────────────────────────────────────
-
-
-def test_find_latest_m4a_returns_newest(tmp_path: Path) -> None:
-    """Returns the most recently modified .m4a file."""
-    f1 = tmp_path / "old.m4a"
-    f1.write_text("x")
-    time.sleep(0.05)
-    f2 = tmp_path / "new.m4a"
-    f2.write_text("x")
-
-    result = _find_latest_m4a(str(tmp_path))
-    assert result == str(f2)
-
-
-def test_find_latest_m4a_empty_dir(tmp_path: Path) -> None:
-    """Empty directory returns empty string."""
-    assert _find_latest_m4a(str(tmp_path)) == ""
 
 
 # ── Cookies detection ────────────────────────────────────────────────────
@@ -776,17 +808,14 @@ def test_check_safari_cookies_no_login(tmp_path: Path) -> None:
 
 @patch(f"{_PATCH}.log_event")
 @patch(f"{_PATCH}.subprocess.run")
-def test_download_uses_cookies_flag(mock_run: MagicMock, mock_log: MagicMock) -> None:
+def test_download_uses_cookies_flag(
+    mock_run: MagicMock, mock_log: MagicMock, tmp_path: Path
+) -> None:
     """download_track includes --cookies-from-browser when _use_cookies=True."""
     yt._use_cookies = True
-    mock_run.return_value = MagicMock(stdout="path.m4a\n200\n", stderr="", returncode=0)
+    mock_run.side_effect = _fake_ytdlp()
 
-    with (
-        patch(f"{_PATCH}.os.path.exists", return_value=True),
-        patch(f"{_PATCH}.os.path.getsize", return_value=1000),
-        patch(f"{_PATCH}.os.makedirs"),
-    ):
-        download_track("https://yt/v1", "/tmp/dl")
+    download_track("https://yt/v1", str(tmp_path))
 
     cmd = mock_run.call_args[0][0]
     assert "--cookies-from-browser" in cmd

@@ -145,7 +145,8 @@ def test_marks_track_as_in_library(
     data_root.mkdir()
     (data_root / ".data").mkdir()
     (data_root / ".data" / "tracks.json").write_text(
-        '{"AP_BAD_GUY": {"isrc": "FRABC1234567", "title": "Bad Guy", "apple_id": "AP_BAD_GUY"}}'
+        '{"BADB0000000000A1": {"isrc": "FRABC1234567", "title": "Bad Guy",'
+        ' "apple_id": "BADB0000000000A1"}}'
     )
     monkeypatch.setattr(
         "music_manager.cli.playlist_tracks.load_config",
@@ -158,13 +159,13 @@ def test_marks_track_as_in_library(
         ),
         patch(
             "music_manager.cli.playlist_tracks.apple_ids_exist",
-            return_value={"AP_BAD_GUY"},
+            return_value={"BADB0000000000A1"},
         ),
     ):
         playlist_tracks.main(["42"])
     out = json.loads(capsys.readouterr().out)
     assert out["tracks"][0]["in_library"] is True
-    assert out["tracks"][0]["apple_id"] == "AP_BAD_GUY"
+    assert out["tracks"][0]["apple_id"] == "BADB0000000000A1"
     # Second track ISRC is not in the library → in_library False.
     assert out["tracks"][1]["in_library"] is False
     assert out["tracks"][1]["apple_id"] == ""
@@ -209,7 +210,7 @@ def test_drops_orphaned_apple_id(
     data_root.mkdir()
     (data_root / ".data").mkdir()
     (data_root / ".data" / "tracks.json").write_text(
-        '{"AP_DELETED": {"isrc": "FRABC1234567", "apple_id": "AP_DELETED"}}'
+        '{"DE1E7ED000000001": {"isrc": "FRABC1234567", "apple_id": "DE1E7ED000000001"}}'
     )
     monkeypatch.setattr(
         "music_manager.cli.playlist_tracks.load_config",
@@ -226,7 +227,7 @@ def test_drops_orphaned_apple_id(
         ) as mock_check,
     ):
         playlist_tracks.main(["42"])
-    mock_check.assert_called_once_with(["AP_DELETED"])
+    mock_check.assert_called_once_with(["DE1E7ED000000001"])
     out = json.loads(capsys.readouterr().out)
     assert out["tracks"][0]["in_library"] is False
     assert out["tracks"][0]["apple_id"] == ""

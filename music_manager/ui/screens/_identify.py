@@ -5,8 +5,36 @@ from typing import TYPE_CHECKING
 from textual import work
 
 from music_manager.core.models import PendingTrack, Track
-from music_manager.ui.render import render_help, render_sub_header
-from music_manager.ui.text import HELP_BACK
+from music_manager.ui.render import header, progress, status, summary
+from music_manager.ui.styles import DOT
+from music_manager.ui.text import (
+    ALBUM_COUNT,
+    HELP_BACK,
+    HELP_IDENTIFY,
+    HELP_IDENTIFY_PICK,
+    HELP_WORKING,
+    IDENTIFY_CANCEL_QUESTION,
+    IDENTIFY_CRUMB,
+    IDENTIFY_DONE,
+    IDENTIFY_ERROR,
+    IDENTIFY_MATCHING,
+    IDENTIFY_PENDING,
+    IDENTIFY_PENDING_ALBUMS,
+    IDENTIFY_SCAN_LIBRARY,
+    IDENTIFY_SEARCHING,
+    IDENTIFY_SEARCHING_ALBUM,
+    IDENTIFY_SEARCHING_ALBUMS,
+    IDENTIFY_SEARCHING_TRACKS,
+    IDENTIFY_TITLE,
+    IDENTIFY_UP_TO_DATE,
+    PROMPT_IDENTIFY_CANCEL,
+    SUMMARY_FAILED,
+    SUMMARY_IDENTIFIED,
+    SUMMARY_NO_ACTION,
+    Plural,
+    plural,
+    track_count,
+)
 
 if TYPE_CHECKING:
     from music_manager.ui.screens._protocol import MenuScreenProto
@@ -23,18 +51,32 @@ class IdentifyMixin(_MixinBase):
 
     def _start_identify(self) -> None:
         """Launch library identification (album-based review)."""
-        from music_manager.ui.text import (  # noqa: PLC0415
-            IDENTIFY_SCANNING,
-            IDENTIFY_TITLE,
-        )
+        from music_manager.ui.text import IDENTIFY_SCANNING  # noqa: PLC0415
 
         self._return_to = "main"
         self._cancel_requested = False
+        self._identify_cancel_pending = False
         self._view = "identifying"
-        self._set_header(render_sub_header(IDENTIFY_TITLE))
-        self._set_body(render_help(f"\n\n  {IDENTIFY_SCANNING}", with_newline=False))
-        self._set_help("")
+        self._set_header(lambda: header(IDENTIFY_TITLE))
+        self._set_body(lambda: status("busy", IDENTIFY_SCANNING))
+        self._set_help(HELP_IDENTIFY)
         self._run_identify()
+
+    def _ask_identify_cancel(self) -> None:
+        """Esc during identification: ask in the hint bar, work keeps running."""
+        self._identify_cancel_pending = True
+        self._set_prompt(IDENTIFY_CANCEL_QUESTION, PROMPT_IDENTIFY_CANCEL)
+
+    def _resume_identify(self) -> None:
+        """Dismiss the cancel question; identification was never interrupted."""
+        self._identify_cancel_pending = False
+        self._set_help(HELP_IDENTIFY)
+
+    def _confirm_identify_cancel(self) -> None:
+        """Cancel confirmed: stop at the next checkpoint."""
+        self._identify_cancel_pending = False
+        self._cancel_requested = True
+        self._set_help(HELP_WORKING)
 
     @work(thread=True)
     def _run_identify(self) -> None:
@@ -54,7 +96,7 @@ class IdentifyMixin(_MixinBase):
                     self._identify_render_progress,
                     current,
                     total,
-                    "Scan bibliothèque...",
+                    IDENTIFY_SCAN_LIBRARY,
                 )
 
             prefs_path = self._paths.preferences_path if self._paths else ""
@@ -77,35 +119,15 @@ class IdentifyMixin(_MixinBase):
         self,
         current: int,
         total: int,
-        label: str = "Recherche sur Deezer...",
+        label: str = IDENTIFY_SEARCHING,
     ) -> None:
         """Update progress bar during identification."""
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.styles import BLUE as _BLUE  # noqa: PLC0415
-
-        pct = current / total if total else 0
-        bar_width = 30
-        filled = int(bar_width * pct)
-        bar = "█" * filled + "░" * (bar_width - filled)
-
-        body = RichText()
-        body.append(f"\n  {label}  ", style="dim")
-        body.append(f"[{bar}]", style=f"bold {_BLUE}")
-        body.append(f"  {current}/{total}", style="dim")
-        self._set_body(body)
+        self._set_body(lambda: progress(label, current, total))
 
     def _on_identify_done(self, result) -> None:
         """Identification finished — show summary + start album review."""
-        from music_manager.ui.text import HELP_BACK  # noqa: PLC0415
-
         if result is None:
-            self._set_body(
-                render_help(
-                    "\n  Erreur lors de l'identification.",
-                    with_newline=False,
-                )
-            )
+            self._set_body(lambda: status("error", IDENTIFY_ERROR))
             self._set_help(HELP_BACK)
             self._view = "identify_summary"
             return
@@ -115,27 +137,21 @@ class IdentifyMixin(_MixinBase):
         self._identify_album_idx = 0
 
         # Build summary
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.styles import CHECK as _CHECK  # noqa: PLC0415
-
-        body = RichText()
-        body.append("\n")
-        parts = []
-        if result.auto_validated:
-            parts.append(f"{result.auto_validated} identifiée(s)")
+        parts: list[tuple[int, str | Plural]] = [(result.auto_validated, SUMMARY_IDENTIFIED)]
         if result.albums_to_review:
+            albums_count = len(result.albums_to_review)
             album_tracks = sum(len(a.get("apple_ids", [])) for a in result.albums_to_review)
-            parts.append(f"{album_tracks} en attente ({len(result.albums_to_review)} albums)")
-
-        if parts:
-            body.append(f"  {_CHECK}  ", style="green")
-            body.append(" · ".join(parts))
+            if album_tracks:
+                pending = IDENTIFY_PENDING.format(albums=plural(albums_count, ALBUM_COUNT))
+                parts.append((album_tracks, pending))
+            else:
+                # Albums without known tracks still need a look: never "à jour".
+                parts.append((albums_count, IDENTIFY_PENDING_ALBUMS))
+        if result.auto_validated or result.albums_to_review:
+            kind = "warning" if result.albums_to_review else "success"
+            self._set_body(lambda: summary(parts, IDENTIFY_UP_TO_DATE, kind=kind))
         else:
-            body.append(f"  {_CHECK}  Bibliothèque à jour", style="green")
-
-        body.append("\n")
-        self._set_body(body)
+            self._set_body(lambda: status("success", IDENTIFY_UP_TO_DATE))
 
         if result.albums_to_review:
             from music_manager.ui.text import HELP_IDENTIFY_DONE  # noqa: PLC0415
@@ -152,17 +168,10 @@ class IdentifyMixin(_MixinBase):
             self._identify_show_summary()
             return
 
-        from music_manager.ui.text import IDENTIFY_TITLE  # noqa: PLC0415
-
-        self._set_header(render_sub_header(IDENTIFY_TITLE))
+        self._set_header(lambda: header(IDENTIFY_TITLE))
         self._view = "modify_working"
-        self._set_body(
-            render_help(
-                "\n  Recherche des albums sur Deezer...",
-                with_newline=False,
-            )
-        )
-        self._set_help("")
+        self._set_body(lambda: status("busy", IDENTIFY_SEARCHING_ALBUMS))
+        self._set_help(HELP_WORKING)
         self._identify_batch_resolve()
 
     @work(thread=True)
@@ -340,12 +349,9 @@ class IdentifyMixin(_MixinBase):
             artist = group.get("artist", "")
             self._view = "modify_working"
             self._set_body(
-                render_help(
-                    f"\n  Recherche : {album_name}...",
-                    with_newline=False,
-                )
+                lambda: status("busy", IDENTIFY_SEARCHING_ALBUM.format(album=album_name))
             )
-            self._set_help("")
+            self._set_help(HELP_WORKING)
             self._identify_search_album(album_name, artist)
 
     @work(thread=True)
@@ -388,12 +394,7 @@ class IdentifyMixin(_MixinBase):
             if album_id:
                 apple_ids = group.get("apple_ids", [])
                 self._view = "modify_working"
-                self._set_body(
-                    render_help(
-                        "\n  Correspondance des pistes...",
-                        with_newline=False,
-                    )
-                )
+                self._set_body(lambda: status("busy", IDENTIFY_MATCHING))
                 self._identify_confirm_album(album_id, apple_ids)
                 return
 
@@ -426,25 +427,19 @@ class IdentifyMixin(_MixinBase):
         artist = group.get("artist", "")
         idx = self._identify_album_idx + 1
         total_albums = len(self._identify_albums_to_review)
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.styles import BLUE as _BLUE  # noqa: PLC0415
-
         header_title = f"{album_name} — {artist}" if artist else album_name
-        header = RichText()
-        header.append(header_title, style=f"bold {_BLUE}")
-        header.append(f"  ({count} piste{'s' if count != 1 else ''})", style="dim")
+        meta = track_count(count)
         if total_albums > 1:
-            header.append(f"  ({idx}/{total_albums})", style="dim")
-        self._set_header(header)
+            meta += f" {DOT} {idx}/{total_albums}"
+        self._set_header(lambda: header(header_title, meta, (IDENTIFY_CRUMB,)))
         self._set_body(
-            render_modify_editions(
+            lambda: render_modify_editions(
                 self._modify_editions,
                 best_idx,
                 best_idx=best_idx,
             )
         )
-        self._set_help("↑↓  naviguer    ⏎  sélectionner    p  voir    s  passer    esc  retour")
+        self._set_help(HELP_IDENTIFY_PICK)
 
     def _identify_preview_album(self) -> None:
         """Open selected album on Deezer in browser."""
@@ -486,12 +481,7 @@ class IdentifyMixin(_MixinBase):
         apple_ids = group.get("apple_ids", [])
 
         self._view = "modify_working"
-        self._set_body(
-            render_help(
-                "\n  Correspondance des pistes...",
-                with_newline=False,
-            )
-        )
+        self._set_body(lambda: status("busy", IDENTIFY_MATCHING))
         self._identify_confirm_album(album_id, apple_ids)
 
     @work(thread=True)
@@ -549,17 +539,12 @@ class IdentifyMixin(_MixinBase):
             self._identify_show_summary()
             return
 
-        from music_manager.ui.text import IDENTIFY_TITLE  # noqa: PLC0415
-
-        self._set_header(render_sub_header(IDENTIFY_TITLE))
+        self._set_header(lambda: header(IDENTIFY_TITLE))
         self._view = "modify_working"
         self._set_body(
-            render_help(
-                f"\n  Recherche Deezer... ({len(apple_ids)} pistes)",
-                with_newline=False,
-            )
+            lambda: status("busy", IDENTIFY_SEARCHING_TRACKS.format(count=len(apple_ids)))
         )
-        self._set_help("")
+        self._set_help(HELP_WORKING)
         self._resolve_individual_worker(apple_ids)
 
     @work(thread=True)
@@ -644,33 +629,16 @@ class IdentifyMixin(_MixinBase):
 
     def _identify_show_summary(self) -> None:
         """Show final summary."""
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.styles import CHECK as _CHECK  # noqa: PLC0415
-
-        body = RichText()
-        body.append(f"\n  {_CHECK}  Identification termin\u00e9e\n", style="green")
-        self._set_body(body)
+        self._set_body(lambda: status("success", IDENTIFY_DONE))
         self._set_help(HELP_BACK)
         self._view = "identify_summary"
 
     def _identify_ignore_track(self, pending: PendingTrack) -> None:
         """Ignore track permanently — save to preferences."""
-        from music_manager.core.io import load_json, save_json  # noqa: PLC0415
+        from music_manager.core.config import add_ignored_track  # noqa: PLC0415
 
-        if not self._paths:
-            return
-
-        prefs_path = self._paths.preferences_path
-        prefs = load_json(prefs_path)
-        raw = prefs.get("ignored_tracks")
-        ignored: list = raw if isinstance(raw, list) else []
-
-        key = f"{pending.csv_title.lower()}::{pending.csv_artist.lower()}"
-        if key not in ignored:
-            ignored.append(key)
-            prefs["ignored_tracks"] = ignored
-            save_json(prefs_path, prefs)
+        if self._paths:
+            add_ignored_track(self._paths.preferences_path, pending.csv_title, pending.csv_artist)
 
     def _execute_identify_confirmations(self) -> None:
         """Confirm accepted tracks from individual review (no import)."""
@@ -712,26 +680,9 @@ class IdentifyMixin(_MixinBase):
                 confirmed += 1
 
         # Show summary
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.styles import CHECK as _CHECK  # noqa: PLC0415
-
-        body = RichText()
-        body.append("\n")
-        parts = []
-        if confirmed:
-            parts.append(f"{confirmed} identifiée(s)")
-        if self._review_skipped:
-            parts.append(f"{self._review_skipped} passée(s)")
-
-        if parts:
-            body.append(f"  {_CHECK}  ", style="green")
-            body.append(" · ".join(parts))
-        else:
-            body.append(f"  {_CHECK}  Aucune action", style="green")
-        body.append("\n")
-
-        self._set_body(body)
+        parts = [(confirmed, SUMMARY_IDENTIFIED), (self._review_skipped, SUMMARY_FAILED)]
+        kind = "warning" if self._review_skipped else "success"
+        self._set_body(lambda: summary(parts, SUMMARY_NO_ACTION, kind=kind))
         self._set_help(HELP_BACK)
         self._view = "identify_summary"
         self._identify_apple_ids = []

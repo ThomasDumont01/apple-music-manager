@@ -8,16 +8,19 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from music_manager.core.config import Paths
-from music_manager.core.io import load_csv, load_json, save_csv
+from music_manager.core.config import Paths, ignored_track_key, load_ignored_tracks
+from music_manager.core.io import load_csv, save_csv
 from music_manager.core.logger import log_event
 from music_manager.core.models import PendingTrack
-from music_manager.pipeline.dedup import is_duplicate
+from music_manager.pipeline.dedup import find_apple_id, is_duplicate, remove_failed
 from music_manager.pipeline.importer import cleanup_covers, import_resolved_track
 from music_manager.services.albums import Albums
 from music_manager.services.apple import add_to_playlist
 from music_manager.services.resolver import resolve
 from music_manager.services.tracks import Tracks
+
+# Re-exported for callers importing them from here (UI import screen).
+__all__ = ["ImportResult", "find_apple_id", "process_csv", "remove_failed"]
 
 # ── Result type ──────────────────────────────────────────────────────────────
 
@@ -56,11 +59,7 @@ def process_csv(
         return result
 
     # ── Load ignored tracks ──────────────────────────────
-    ignored_tracks: set[str] = set()
-    prefs = load_json(paths.preferences_path)
-    raw = prefs.get("ignored_tracks", [])
-    if isinstance(raw, list):
-        ignored_tracks = set(raw)
+    ignored_tracks = load_ignored_tracks(paths.preferences_path)
 
     # ── Live Apple Music library ─────────────────────────
     # tracks.json can be ahead of reality: a track the user deleted from Apple
@@ -89,7 +88,7 @@ def process_csv(
         isrc = (row.get("isrc", "") or "").upper()
 
         # Ignored check
-        if f"{title.lower()}::{artist.lower()}" in ignored_tracks:
+        if ignored_track_key(title, artist) in ignored_tracks:
             result.skipped += 1
             if on_row:
                 on_row(idx, total, title, artist, "skipped")
@@ -187,7 +186,7 @@ def process_csv(
     return result
 
 
-# ── Public helpers ───────────────────────────────────────────────────────────
+# ── Private Functions ────────────────────────────────────────────────────────
 
 
 def _live_apple_ids() -> set[str] | None:
@@ -204,107 +203,3 @@ def _live_apple_ids() -> set[str] | None:
         log_event("library_scan_failed", stage="import_csv", reason=str(exc)[:200])
         return None
     return set(library) if library else None
-
-
-def find_apple_id(isrc: str, title: str, artist: str, tracks_store: Tracks) -> str:
-    """Find apple_id for a track already in the store.
-
-    Same matching logic as is_duplicate(): ISRC → strict → soft fallback.
-    """
-    from music_manager.core.normalize import (  # noqa: PLC0415
-        first_artist,
-        normalize,
-        prepare_title,
-    )
-
-    isrc = (isrc or "").upper()
-
-    # By ISRC (index lookup, then fallback scan for same ISRC with apple_id)
-    if isrc:
-        entry = tracks_store.get_by_isrc(isrc)
-        if entry and entry.get("apple_id"):
-            return entry["apple_id"]
-        # Index may point to entry without apple_id — scan for another with same ISRC
-        for other in tracks_store.all().values():
-            if (other.get("isrc", "") or "").upper() == isrc and other.get("apple_id"):
-                return other["apple_id"]
-
-    # O(1) index lookup by normalized title+artist
-    norm_title = normalize(title)
-    norm_artist = normalize(artist)
-    entry = tracks_store.get_by_title_artist(norm_title, norm_artist)
-    if entry and entry.get("apple_id"):
-        # If both have ISRC and they differ → different recordings, skip
-        entry_isrc = (entry.get("isrc", "") or "").upper()
-        if not (isrc and entry_isrc and isrc != entry_isrc):
-            return entry["apple_id"]
-        # ISRC conflict but same CSV origin → already processed
-        csv_t = entry.get("csv_title") or ""
-        if (
-            csv_t
-            and normalize(csv_t) == norm_title
-            and normalize(entry.get("csv_artist") or "") == norm_artist
-        ):
-            return entry["apple_id"]
-
-    # Soft fallback: linear scan for csv_title and prepare_title
-    prep_title = prepare_title(title)
-    first_norm_artist = normalize(first_artist(artist))
-
-    for entry in tracks_store.all().values():
-        if not entry.get("apple_id"):
-            continue
-
-        # Strict: csv_title + csv_artist (bypasses ISRC conflict — same CSV origin)
-        csv_t = entry.get("csv_title", "")
-        if (
-            csv_t
-            and normalize(csv_t) == norm_title
-            and normalize(entry.get("csv_artist", "")) == norm_artist
-        ):
-            return entry["apple_id"]
-
-        # Soft: prepare_title + first_artist
-        # But not if both have ISRC and they differ (different recordings)
-        entry_isrc = (entry.get("isrc", "") or "").upper()
-        if isrc and entry_isrc and isrc != entry_isrc:
-            continue
-        if (
-            prepare_title(entry.get("title", "")) == prep_title
-            and normalize(first_artist(entry.get("artist", ""))) == first_norm_artist
-        ):
-            return entry["apple_id"]
-
-    return ""
-
-
-def remove_failed(
-    isrc: str,
-    title: str,
-    artist: str,
-    tracks_store: Tracks,
-) -> None:
-    """Remove failed entries from tracks.json so they can be retried."""
-    from music_manager.core.normalize import normalize  # noqa: PLC0415
-
-    if isrc:
-        entry = tracks_store.get_by_isrc(isrc)
-        if entry and entry.get("status") == "failed":
-            # Find the apple_id key for this entry
-            for aid, ent in list(tracks_store.all().items()):
-                if ent is entry:
-                    tracks_store.remove(aid)
-                    break
-            return
-
-    norm_title = normalize(title)
-    norm_artist = normalize(artist)
-    for apple_id, entry in list(tracks_store.all().items()):
-        if entry.get("status") != "failed":
-            continue
-        if (
-            normalize(entry.get("title", "")) == norm_title
-            and normalize(entry.get("artist", "")) == norm_artist
-        ):
-            tracks_store.remove(apple_id)
-            return

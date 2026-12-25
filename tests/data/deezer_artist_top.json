@@ -1,0 +1,51 @@
+{
+ "data": [
+  {
+   "id": 67238732,
+   "title": "Instant Crush (feat. Julian Casablancas)",
+   "duration": 337,
+   "rank": 972797,
+   "artist": {
+    "id": 27,
+    "name": "Daft Punk"
+   },
+   "album": {
+    "id": 6575789,
+    "title": "Random Access Memories"
+   },
+   "type": "track"
+  },
+  {
+   "id": 66609426,
+   "title": "Get Lucky (Radio Edit - feat. Pharrell Williams and Nile Rodgers)",
+   "duration": 248,
+   "rank": 954234,
+   "artist": {
+    "id": 27,
+    "name": "Daft Punk"
+   },
+   "album": {
+    "id": 6516139,
+    "title": "Get Lucky (Radio Edit - feat. Pharrell Williams and Nile Rodgers)"
+   },
+   "type": "track"
+  },
+  {
+   "id": 3135553,
+   "title": "One More Time",
+   "duration": 320,
+   "rank": 934309,
+   "artist": {
+    "id": 27,
+    "name": "Daft Punk"
+   },
+   "album": {
+    "id": 302127,
+    "title": "Discovery"
+   },
+   "type": "track"
+  }
+ ],
+ "total": 100,
+ "next": "https://api.deezer.com/artist/27/top?limit=3&index=3"
+}

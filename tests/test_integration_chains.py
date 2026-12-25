@@ -193,18 +193,19 @@ class TestModifyStoreDedup:
     """After change_edition replaces a track, dedup reflects the swap."""
 
     @patch(f"{_P_IMPORTER}.cleanup_covers")
-    @patch(f"{_P_APPLE}.delete_tracks")
     @patch(f"{_P_IMPORTER}.import_resolved_track")
     @patch(f"{_P_RESOLVER}.resolve_by_id")
     def test_change_edition_dedup_finds_new_not_old(
         self,
         mock_resolve,
         mock_import,
-        mock_delete,
         mock_cleanup,
         tmp_path: Path,
+        fake_music,
     ) -> None:
         """change_edition replaces apple_id — dedup finds new, not old."""
+        fake_music.add_track("OLD_AP")
+        fake_music.add_track("NEW_AP")
         tracks = Tracks(str(tmp_path / "t.json"))
         albums = Albums(str(tmp_path / "a.json"))
         paths = _paths(tmp_path)
@@ -264,18 +265,20 @@ class TestModifyStoreDedup:
         assert is_duplicate("ISRC_OLD", "Song (Standard)", "Artist", tracks) is False
 
     @patch(f"{_P_IMPORTER}.cleanup_covers")
-    @patch(f"{_P_APPLE}.delete_tracks")
     @patch(f"{_P_IMPORTER}.import_resolved_track")
     @patch(f"{_P_RESOLVER}.resolve_by_id")
     def test_change_edition_preserves_other_tracks(
         self,
         mock_resolve,
         mock_import,
-        mock_delete,
         mock_cleanup,
         tmp_path: Path,
+        fake_music,
     ) -> None:
         """change_edition on one track doesn't affect others in the store."""
+        fake_music.add_track("AP1")
+        fake_music.add_track("AP2")
+        fake_music.add_track("AP1_NEW")
         tracks = Tracks(str(tmp_path / "t.json"))
         albums = Albums(str(tmp_path / "a.json"))
         paths = _paths(tmp_path)
@@ -489,3 +492,197 @@ class TestIgnoredTracksConsistency:
         assert result.skipped == 1
         assert result.imported == 1
         assert call_count[0] == 1  # only one import call
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# FakeMusic chains — stateful Apple Music (tests/conftest.py), real pipelines
+# ══════════════════════════════════════════════════════════════════════════
+
+
+def _youtube_ok(tmp_path: Path):
+    """download_track stand-in: writes a real file, right duration."""
+
+    def _download(url: str, output_dir: str) -> tuple[str, int]:
+        safe = "".join(char if char.isalnum() else "_" for char in url)
+        path = tmp_path / f"yt_{safe}.m4a"
+        path.write_bytes(b"audio")
+        return str(path), 200
+
+    return _download
+
+
+class TestFakeMusicChains:
+    """Full pipelines against a stateful Apple Music: membership never lost."""
+
+    def test_import_dedup_playlist(self, tmp_path: Path, fake_music) -> None:
+        """Playlist CSV: dup row reuses the library track, new row imported, order kept.
+
+        Re-running the same CSV imports nothing and adds no duplicate entry.
+        """
+        paths = _paths(tmp_path)
+        tracks = Tracks(str(tmp_path / "t.json"))
+        albums = Albums(str(tmp_path / "a.json"))
+        known = fake_music.add_track(title="Déjà là")
+        tracks.add(
+            known,
+            {
+                "apple_id": known,
+                "title": "Déjà là",
+                "artist": "Zaz",
+                "isrc": "FRAB00000001",
+                "deezer_id": 5,
+                "status": "done",
+            },
+        )
+        csv_path = Path(paths.playlists_dir) / "Été & Co.csv"
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        save_csv(
+            str(csv_path),
+            [
+                {"title": "Nouveau", "artist": "Mø", "album": "A", "isrc": "dkab00000002"},
+                {"title": "Déjà là", "artist": "Zaz", "album": "B", "isrc": "frab00000001"},
+            ],
+        )
+        new_track = Track(
+            isrc="DKAB00000002",
+            title="Nouveau",
+            artist="Mø",
+            album="A",
+            duration=200,
+            deezer_id=77,
+        )
+
+        with (
+            patch(
+                "music_manager.options.import_tracks._live_apple_ids",
+                side_effect=lambda: set(fake_music.library),
+            ),
+            patch(
+                "music_manager.options.import_tracks.resolve",
+                return_value=ResolveResult("resolved", track=new_track),
+            ),
+            patch(f"{_P_IMPORTER}.download_cover", return_value=""),
+            patch(f"{_P_IMPORTER}.search_by_isrc_detailed", return_value=([{"url": "v1"}], "")),
+            patch(f"{_P_IMPORTER}.download_track", side_effect=_youtube_ok(tmp_path)),
+            patch(f"{_P_IMPORTER}.tag_audio_file", return_value=True),
+        ):
+            first = process_csv(str(csv_path), paths, tracks, albums)
+            second = process_csv(str(csv_path), paths, tracks, albums)
+
+        new_id = new_track.apple_id
+        assert first.imported == 1 and first.skipped == 1
+        assert fake_music.playlist("Été & Co") == [new_id, known]
+        assert second.imported == 0 and second.skipped == 2
+        assert fake_music.playlist("Été & Co") == [new_id, known]  # no duplicate entries
+        assert fake_music.calls.count("import_file") == 1
+        assert is_duplicate("DKAB00000002", "x", "y", tracks) is True
+        assert tracks.get_by_isrc("dkab00000002")["apple_id"] == new_id  # type: ignore[index]
+        assert list(tmp_path.glob("yt_*")) == []  # download removed (Music has its copy)
+
+    def test_modify_edition_keeps_playlist_membership(self, tmp_path: Path, fake_music) -> None:
+        """Album edition change: swapped + metadata-only tracks, every playlist intact."""
+        from music_manager.options.modify_track import (  # noqa: PLC0415
+            TrackMatch,
+            change_album_edition,
+        )
+
+        paths = _paths(tmp_path)
+        tracks = Tracks(str(tmp_path / "t.json"))
+        albums = Albums(str(tmp_path / "a.json"))
+        other = fake_music.add_track(title="Other")
+        song_a = fake_music.add_track(title="Song A")
+        song_b = fake_music.add_track(title="Song B")
+        fake_music.favorited.add(song_a)
+        tracks.add(
+            song_a,
+            {
+                "title": "Song A",
+                "artist": "Art",
+                "isrc": "OLDA00000001",
+                "play_count": 9,
+                "loved": True,
+            },
+        )
+        tracks.add(song_b, {"title": "Song B", "artist": "Art", "isrc": "SAME00000002"})
+        tracks.add(other, {"title": "Other", "artist": "X", "isrc": "OTHR00000003"})
+        fake_music.add_playlist("Mix", [song_a, other, song_b, song_a])
+        fake_music.add_playlist("Mix", [song_b])  # homonym
+        fake_music.add_playlist("Solo", [other])
+
+        tracklist = [{"id": 1, "title": "Song A"}, {"id": 2, "title": "Song B"}]
+        full = {
+            1: {"id": 1, "isrc": "NEWA00000001", "title": "Song A", "artist": {"name": "Art"}},
+            2: {"id": 2, "isrc": "SAME00000002", "title": "Song B", "artist": {"name": "Art"}},
+        }
+        album_data = {"title": "Deluxe", "cover_url": ""}
+
+        with (
+            patch(f"{_P_RESOLVER}.fetch_album_with_cover", return_value=album_data),
+            patch(f"{_P_RESOLVER}.get_album_tracklist", return_value=tracklist),
+            patch(
+                f"{_P_RESOLVER}.deezer_get",
+                side_effect=lambda endpoint: full[int(endpoint.rsplit("/", 1)[1])],
+            ),
+            patch(f"{_P_IMPORTER}.search_by_isrc_detailed", return_value=([{"url": "v"}], "")),
+            patch(f"{_P_IMPORTER}.download_track", side_effect=_youtube_ok(tmp_path)),
+            patch(f"{_P_IMPORTER}.tag_audio_file", return_value=True),
+            patch(f"{_P_IMPORTER}.download_cover", return_value=""),
+        ):
+            result = change_album_edition(
+                [
+                    TrackMatch(song_a, "Song A", "Art", "Std", "OLDA00000001", 0),
+                    TrackMatch(song_b, "Song B", "Art", "Std", "SAME00000002", 0),
+                ],
+                99,
+                paths,
+                tracks,
+                albums,
+            )
+
+        assert result.success is True
+        new_a = tracks.apple_id_for_isrc("NEWA00000001")
+        assert new_a and new_a != song_a
+        mixes = [ids for name, ids in fake_music.playlists.values() if name == "Mix"]
+        assert mixes == [[new_a, other, song_b, new_a], [song_b]]
+        assert fake_music.playlist("Solo") == [other]
+        assert song_a not in fake_music.library
+        assert new_a in fake_music.favorited
+        assert tracks.get_by_apple_id(song_a) is None
+        assert tracks.get_by_apple_id(new_a)["play_count"] == 9  # type: ignore[index]
+        assert tracks.get_by_apple_id(song_b)["album"] == "Deluxe"  # type: ignore[index]
+        assert is_duplicate("OLDA00000001", "zz", "zz", tracks) is False
+        assert is_duplicate("NEWA00000001", "zz", "zz", tracks) is True
+
+    def test_fix_metadata_mp3_convert_keeps_playlists(self, tmp_path: Path, fake_music) -> None:
+        """Explicit on an MP3 → M4A swap: same playlist positions, old gone, flag on new."""
+        from music_manager.options.fix_metadata import apply_explicit_batch  # noqa: PLC0415
+
+        tracks = Tracks(str(tmp_path / "t.json"))
+        mp3 = tmp_path / "Chanson é.mp3"
+        mp3.write_bytes(b"ID3")
+        old_id = fake_music.add_track(title="Chanson é", file_path=str(mp3))
+        other = fake_music.add_track(title="Other")
+        tracks.add(
+            old_id,
+            {"title": "Chanson é", "artist": "A", "isrc": "FRAB0000000X", "file_path": str(mp3)},
+        )
+        fake_music.add_playlist("Road", [other, old_id, other])
+        fake_music.add_playlist("Road", [old_id])  # homonym, other folder
+
+        def _fake_convert(mp3_path: str, apple_id: str, is_explicit: bool, store) -> str:
+            converted = tmp_path / f"conv_{apple_id}.m4a"
+            converted.write_bytes(b"m4a")
+            return str(converted)
+
+        with patch(f"{_P_FIXMETA}.convert_to_m4a", side_effect=_fake_convert):
+            applied = apply_explicit_batch([(old_id, True)], tracks)
+
+        (divergence,) = applied
+        new_id = divergence.apple_id
+        roads = [ids for name, ids in fake_music.playlists.values() if name == "Road"]
+        assert roads == [[other, new_id, other], [new_id]]
+        assert old_id not in fake_music.library
+        assert tracks.get_by_apple_id(old_id) is None
+        assert tracks.get_by_apple_id(new_id)["explicit"] is True  # type: ignore[index]
+        assert tracks.get_by_isrc("FRAB0000000X")["apple_id"] == new_id  # type: ignore[index]
+        assert list(tmp_path.glob("conv_*")) == []  # temp M4A removed

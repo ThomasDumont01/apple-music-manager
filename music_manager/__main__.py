@@ -17,6 +17,13 @@ from music_manager.services.albums import Albums
 from music_manager.services.apple import Apple
 from music_manager.services.tracks import Tracks
 
+# ── Constants ────────────────────────────────────────────────────────────────
+
+WIDGET_BUSY_MESSAGE = (
+    "Un import ou une découverte du widget est en cours."
+    " Attends la fin (ou annule-le depuis le widget) avant d'ouvrir l'application."
+)
+
 # ── Entry point ──────────────────────────────────────────────────────────────
 
 
@@ -36,6 +43,7 @@ _CLI_COMMANDS = frozenset(
         "playlist-local-tracks",
         "import-cancel",
         "install-widget",
+        "discovery-refresh",
     }
 )
 
@@ -130,27 +138,20 @@ def _run_ui() -> None:
 
     _log_session_start(log_event, config, paths)
 
-    # ── Convert Exportify CSVs before UI ─────────────────
-    _convert_all_exportify(paths.requests_path, paths.playlists_dir)
-
-    # ── Stores (loaded if setup already done) ────────────
-    apple = Apple()
-    tracks = Tracks(paths.tracks_path) if config["setup_done"] else None
-    albums = Albums(paths.albums_path) if config["setup_done"] else None
-
-    # ── Single-instance guard ────────────────────────────
-    # Two UIs writing to tracks.json in parallel
-    # would corrupt the stores. The lock is acquired by ``MusicApp.on_mount``;
-    # here we just refuse to start when a live PID already holds it.
+    # ── Single-instance guard (before any store is loaded) ──
+    # Two UIs — or the UI and a widget worker — writing tracks.json in
+    # parallel would corrupt the stores. The UI lock is acquired by
+    # ``MusicApp.on_mount``; here we refuse to start while another holder
+    # (UI or detached widget job) is alive.
     from music_manager.cli.lock import (  # noqa: PLC0415
         clear_stale_lock,
         is_locked,
         lock_owner_pid,
     )
 
-    # A lock left behind by a crashed instance must be dropped now: kept on
-    # disk it eventually matches a recycled PID and locks the user out.
+    # A lock left behind by a crashed instance must be dropped now.
     clear_stale_lock(paths.ui_lock_path)
+    clear_stale_lock(paths.widget_lock_path)
 
     if is_locked(paths.ui_lock_path):
         other_pid = lock_owner_pid(paths.ui_lock_path)
@@ -158,6 +159,16 @@ def _run_ui() -> None:
             "Music Manager est déjà en cours d'exécution"
             f" (PID {other_pid}). Ferme l'autre instance avant de relancer."
         )
+    if is_locked(paths.widget_lock_path):
+        sys.exit(WIDGET_BUSY_MESSAGE)
+
+    # ── Convert Exportify CSVs before UI ─────────────────
+    _convert_all_exportify(paths.requests_path, paths.playlists_dir)
+
+    # ── Stores (loaded if setup already done) ────────────
+    apple = Apple()
+    tracks = Tracks(paths.tracks_path) if config["setup_done"] else None
+    albums = Albums(paths.albums_path) if config["setup_done"] else None
 
     # ── Launch Textual UI ────────────────────────────────
     from music_manager.ui.app import MusicApp  # noqa: PLC0415
@@ -176,18 +187,31 @@ def _run_ui() -> None:
 
     _session_t0 = _time.monotonic()
 
+    restart = False
     try:
         app.run()
+        # Strict ``is True``: only an explicit request relaunches the process.
+        restart = getattr(app, "restart_requested", False) is True
+        if getattr(app, "lock_refusal", "") == "widget_busy":
+            sys.exit(WIDGET_BUSY_MESSAGE)
     except KeyboardInterrupt:
         pass
     except Exception as exc:
         log_event("crash", error=str(exc))
         sys.exit(f"Erreur fatale : {exc}")
     finally:
+        # Ctrl+C or quitting from a sub-view skips the view switch that
+        # normally saves: flush whatever is still dirty (lock still held).
+        _flush_stores(app, log_event)
         session_ms = int((_time.monotonic() - _session_t0) * 1000)
         log_event("session_end", duration_ms=session_ms)
         # Cleanup temp files left by interrupted operations
-        if hasattr(paths, "tmp_dir") and os.path.isdir(paths.tmp_dir):
+        # Never while a widget job runs: its downloads live in .tmp/ too.
+        if (
+            hasattr(paths, "tmp_dir")
+            and os.path.isdir(paths.tmp_dir)
+            and not is_locked(paths.widget_lock_path)
+        ):
             import shutil  # noqa: PLC0415
 
             try:
@@ -195,8 +219,48 @@ def _run_ui() -> None:
             except OSError:
                 pass
 
+    if restart:
+        _restart_app(paths)
+
 
 # ── Private Functions ────────────────────────────────────────────────────────
+
+
+def _flush_stores(app: object, log_fn: object) -> None:
+    """Save the app's tracks/albums stores if dirty. Never raises.
+
+    Reads them from the app (setup replaces the stores it started with).
+    A failed write (full disk) leaves the file on disk untouched and says so.
+    Skipped when the app moved the data elsewhere (``stores_detached``): the
+    stores still point to the old folder, a save would recreate it.
+    """
+    from collections.abc import Callable  # noqa: PLC0415
+    from typing import Any  # noqa: PLC0415
+
+    log: Callable[..., Any] = log_fn  # type: ignore[assignment]
+    if getattr(app, "stores_detached", False) is True:
+        return
+    for name in ("tracks_store", "albums_store"):
+        save = getattr(getattr(app, name, None), "save", None)
+        if not callable(save):
+            continue
+        try:
+            save()
+        except OSError as exc:
+            log("save_failed", store=name, error=str(exc)[:200], on_exit=True)
+            print(f"Enregistrement impossible ({name}) : {exc}", file=sys.stderr)
+
+
+def _restart_app(paths: Paths) -> None:
+    """Relaunch Music Manager in place (UI asked for it, e.g. after an update).
+
+    The UI lock is released first: the new process must be able to take it,
+    and ``execv`` skips atexit handlers.
+    """
+    from music_manager.cli.lock import release_lock  # noqa: PLC0415
+
+    release_lock(paths.ui_lock_path)
+    os.execv(sys.executable, [sys.executable, "-m", "music_manager"])  # noqa: S606
 
 
 def _log_session_start(

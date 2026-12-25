@@ -137,8 +137,9 @@ class TestCircuitBreaker:
             thr.join()
 
         assert not errors
-        # Failures should be a reasonable number (not negative, not wildly inflated)
-        assert resolver._consecutive_failures >= 0
+        # Each request fails at most once and the breaker may skip the rest:
+        # the counter is bounded by the request count and reached the threshold.
+        assert resolver._CIRCUIT_BREAKER_THRESHOLD <= resolver._consecutive_failures <= 20
 
 
 # ── deezer_get caching ───────────────────────────────────────────────────────
@@ -449,6 +450,22 @@ class TestBuildTrack:
         assert track.preview_url == ""
         assert track.deezer_id == 0
 
+    def test_artist_id_filled_from_deezer_artist(self):
+        """artist_id comes for free from the track payload (discovery seeds)."""
+        deezer_data = self._full_deezer_data()
+        deezer_data["artist"] = {"name": "Test Artist", "id": 27}
+        track = resolver.build_track(deezer_data, self._full_album_data())
+        assert track.artist_id == 27
+
+    def test_artist_id_missing_or_invalid_is_zero(self):
+        """No artist id (or a non-int one) → 0, never a crash."""
+        assert resolver.build_track({"artist": {}, "album": {}}, {}).artist_id == 0
+        assert resolver.build_track({"album": {}}, {}).artist_id == 0
+        bad = {"artist": {"name": "X", "id": "abc"}, "album": {}}
+        assert resolver.build_track(bad, {}).artist_id == 0
+        nullish = {"artist": None, "album": {}}
+        assert resolver.build_track(nullish, {}).artist_id == 0
+
     def test_album_id_zero_falls_back_to_album_data(self):
         """When deezer_data album.id is 0, album_data.id is used."""
         deezer_data = self._full_deezer_data()
@@ -493,6 +510,7 @@ class TestBuildTrack:
 
 
 # ── download_cover_file ──────────────────────────────────────────────────────
+# Full coverage (https/hosts/size/magic/atomic) in tests/test_resolver_optim.py.
 
 
 class TestDownloadCoverFile:
@@ -502,21 +520,6 @@ class TestDownloadCoverFile:
         """No URL → empty string, no HTTP call."""
         assert resolver.download_cover_file("", str(tmp_path), "cov") == ""
 
-    def test_success_writes_file(self, tmp_path):
-        """200 response writes bytes to tmp_dir/name.jpg."""
-        resp = MagicMock(spec=requests.Response)
-        resp.status_code = 200
-        resp.content = b"\xff\xd8\xff\xe0fakejpeg"
-        resp.headers = {"content-type": "image/jpeg"}
-        resp.raise_for_status = MagicMock()
-
-        with patch.object(resolver._SESSION, "get", return_value=resp):
-            path = resolver.download_cover_file("http://x/cover.jpg", str(tmp_path), "cov")
-
-        assert path.endswith("cov.jpg")
-        with open(path, "rb") as fh:
-            assert fh.read() == b"\xff\xd8\xff\xe0fakejpeg"
-
     def test_http_error_returns_empty(self, tmp_path):
         """403/404 raises HTTPError → caught, returns empty (no crash)."""
         resp = MagicMock(spec=requests.Response)
@@ -524,17 +527,7 @@ class TestDownloadCoverFile:
         resp.raise_for_status.side_effect = requests.HTTPError("403 Forbidden")
 
         with patch.object(resolver._SESSION, "get", return_value=resp):
-            result = resolver.download_cover_file("http://x/forbidden.jpg", str(tmp_path), "cov")
-        assert result == ""
-
-    def test_connection_error_returns_empty(self, tmp_path):
-        """ConnectionError caught → empty string."""
-        with patch.object(resolver._SESSION, "get", side_effect=requests.ConnectionError("boom")):
-            result = resolver.download_cover_file("http://x/c.jpg", str(tmp_path), "cov")
-        assert result == ""
-
-    def test_timeout_returns_empty(self, tmp_path):
-        """Timeout caught → empty string."""
-        with patch.object(resolver._SESSION, "get", side_effect=requests.Timeout("slow")):
-            result = resolver.download_cover_file("http://x/c.jpg", str(tmp_path), "cov")
+            result = resolver.download_cover_file(
+                "https://cdn-images.dzcdn.net/forbidden.jpg", str(tmp_path), "cov"
+            )
         assert result == ""

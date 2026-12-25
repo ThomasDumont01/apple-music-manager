@@ -9,9 +9,11 @@ import json
 import os
 import threading
 
-from music_manager.core.io import save_json
+from music_manager.core.io import load_json, save_json
 
 # ── Constants ────────────────────────────────────────────────────────────────
+
+_PREFS_LOCK = threading.Lock()
 
 # save_config() is a read-modify-write: the recommendation feed builds its
 # sections in parallel and any worker can refresh the Spotify token, so
@@ -62,6 +64,34 @@ def save_config(updates: dict[str, object]) -> None:
         save_json(CONFIG_PATH, current)
 
 
+def ignored_track_key(title: str | None, artist: str | None) -> str:
+    """Key of an ignored track in preferences (``title::artist``, lowercase)."""
+    return f"{(title or '').lower()}::{(artist or '').lower()}"
+
+
+def load_ignored_tracks(preferences_path: str) -> set[str]:
+    """Return ignored track keys (lowercased: legacy entries may carry capitals)."""
+    if not preferences_path:
+        return set()
+    raw = load_json(preferences_path).get("ignored_tracks", [])
+    if not isinstance(raw, list):
+        return set()
+    return {item.lower() for item in raw if isinstance(item, str)}
+
+
+def add_ignored_track(preferences_path: str, title: str | None, artist: str | None) -> None:
+    """Append a track to ignored tracks, keeping every other preference intact."""
+    with _PREFS_LOCK:
+        prefs = load_json(preferences_path)
+        raw = prefs.get("ignored_tracks")
+        ignored: list = raw if isinstance(raw, list) else []
+        key = ignored_track_key(title, artist)
+        if key not in ignored:
+            ignored.append(key)
+            prefs["ignored_tracks"] = ignored
+            save_json(preferences_path, prefs)
+
+
 # ── Paths ────────────────────────────────────────────────────────────────────
 
 
@@ -76,6 +106,7 @@ class Paths:
         self.albums_path = os.path.join(data_dir, "albums.json")
         self.preferences_path = os.path.join(data_dir, "preferences.json")
         self.logs_path = os.path.join(data_dir, "logs.jsonl")
+        self.discovery_path = os.path.join(data_dir, "discovery.json")
 
         # Widget/CLI coordination — lives under config dir so it persists
         # independently of the user-chosen data root.

@@ -101,15 +101,6 @@ class AlbumMergeResult:
     failed: int = 0
 
 
-def find_album_merge_candidates(
-    tracks_store: Tracks,
-    albums_store: Albums,
-    on_progress: Callable[[int, int, str], None] | None = None,
-) -> list[AlbumMergeCandidate]:
-    """Return actionable merge candidates from a categorized library scan."""
-    return find_album_merge_scan(tracks_store, albums_store, on_progress).candidates
-
-
 def find_album_merge_scan(
     tracks_store: Tracks,
     albums_store: Albums,

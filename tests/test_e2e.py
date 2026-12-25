@@ -118,18 +118,19 @@ def test_e2e_import_then_reimport(mock_resolve, mock_import, mock_log, tmp_path)
 
 
 @patch(f"{_P_IMPORTER}.cleanup_covers")
-@patch(f"{_P_APPLE}.delete_tracks")
 @patch(f"{_P_IMPORTER}.import_resolved_track")
 @patch(f"{_P_RESOLVER}.resolve_by_id")
 def test_e2e_import_then_change_edition(
     mock_resolve,
     mock_import,
-    mock_del,
     mock_clean,
     tmp_path,
+    fake_music,
 ) -> None:
     """Import track, change edition → old apple_id gone, new one exists,
     dedup detects the new entry."""
+    fake_music.add_track("OLD_AP")
+    fake_music.add_track("NEW_AP")
     tracks = Tracks(str(tmp_path / "t.json"))
     albums = Albums(str(tmp_path / "a.json"))
 
@@ -182,7 +183,8 @@ def test_e2e_import_then_change_edition(
     result = change_edition("OLD_AP", 2, _paths(tmp_path), tracks, albums)
 
     assert result.success is True
-    # Old entry removed
+    # Old entry removed (store + Apple Music)
+    assert "OLD_AP" not in fake_music.library
     assert tracks.get_by_apple_id("OLD_AP") is None
     assert tracks.get_by_isrc("ISRC_OLD") is None
     # New entry exists
@@ -378,13 +380,15 @@ def test_e2e_edit_metadata_then_dedup(mock_update, tmp_path) -> None:
 # ══════════════════════════════════════════════════════════════════════════
 
 
-@patch(f"{_P_FIXMETA}.deezer_get")
+@patch("music_manager.services.resolver.fetch_album_with_cover")
+@patch("music_manager.services.resolver.deezer_get")
 @patch(f"{_P_FIXMETA}.fetch_album_with_cover")
 @patch(f"{_P_FIXMETA}.update_tracks_batch")
 def test_e2e_fix_metadata_detect_and_apply(
     mock_apple_update,
     mock_album,
     mock_dz,
+    mock_resolver_album,
     tmp_path,
 ) -> None:
     """Detect genre divergence → apply correction → re-scan → no divergence."""
@@ -424,6 +428,7 @@ def test_e2e_fix_metadata_detect_and_apply(
         ]
     }
     mock_album.return_value = album_data
+    mock_resolver_album.side_effect = lambda album_id, store: dict(album_data)
     mock_dz.return_value = tracklist
 
     apple = MagicMock()

@@ -8,7 +8,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from music_manager.core.config import Paths
-from music_manager.core.normalize import normalize
+from music_manager.core.logger import log_event
+from music_manager.core.models import PendingTrack, Track
+from music_manager.core.normalize import clean_isrc, normalize
 from music_manager.services.albums import Albums
 from music_manager.services.tracks import Tracks
 
@@ -49,6 +51,8 @@ class ModifyResult:
     success: bool = False
     error: str = ""
     unmatched: list[TrackMatch] = field(default_factory=list)
+    # Set when a download was refused for review (e.g. duration_suspect).
+    pending: PendingTrack | None = None
 
 
 # ── Entry point: search ──────────────────────────────────────────────────────
@@ -147,13 +151,17 @@ def change_edition(
 ) -> ModifyResult:
     """Replace track with a different Deezer edition.
 
-    Downloads new audio via YouTube, imports into Apple Music, deletes old track.
+    Downloads new audio via YouTube, imports it, swaps it into the old
+    track's playlists (likes + plays carried over), then deletes the old one.
+    Any failure leaves the old track as it was.
     """
     from music_manager.pipeline.importer import (  # noqa: PLC0415
         cleanup_covers,
+        discard_pending,
         import_resolved_track,
     )
-    from music_manager.services.apple import delete_tracks  # noqa: PLC0415
+    from music_manager.pipeline.swap import finish_swap  # noqa: PLC0415
+    from music_manager.services.apple import read_playlists  # noqa: PLC0415
     from music_manager.services.resolver import resolve_by_id  # noqa: PLC0415
 
     if on_status:
@@ -163,25 +171,29 @@ def change_edition(
     if not track:
         return ModifyResult(error="deezer_resolve_failed")
 
+    playlists = read_playlists()  # before anything: unreadable → nothing touched
+    if playlists is None:
+        return ModifyResult(error="playlists_unreadable")
+
     if on_status:
         on_status("importing")
 
-    pending = import_resolved_track(track, paths, tracks_store, albums_store)
-    if pending:
-        return ModifyResult(error=pending.reason)
+    try:
+        pending = import_resolved_track(track, paths, tracks_store, albums_store)
+        if pending:
+            discard_pending(pending)  # no review step here: never leak the download
+            return ModifyResult(error=pending.reason, pending=pending)
 
-    # Delete old track — only if new apple_id differs (Apple Music may return same ID)
-    # Remove from store FIRST so crash between steps doesn't leave zombie entry
-    new_apple_id = track.apple_id
-    if new_apple_id != old_apple_id:
         if on_status:
             on_status("deleting_old")
-        tracks_store.remove(old_apple_id)
-        delete_tracks([old_apple_id])
-
-    cleanup_covers(paths.tmp_dir)
+        swap = finish_swap(
+            old_apple_id, track.apple_id, playlists, tracks_store, paths.discovery_path
+        )
+    finally:
+        cleanup_covers(paths.tmp_dir)
     tracks_store.save()
-
+    if not swap.ok:
+        return ModifyResult(error=swap.error)
     return ModifyResult(success=True)
 
 
@@ -194,26 +206,26 @@ def redownload_audio(
 ) -> ModifyResult:
     """Re-download audio from YouTube with same ISRC. Replaces file in Apple Music.
 
-    Uses stored ISRC directly (no Deezer API call). Skips duration check
-    since the user explicitly wants this track.
+    Uses stored ISRC directly (no Deezer API call when the entry is
+    complete). Candidates are tried in order (a blocked video falls back to
+    the next); a download whose length doesn't match the track is refused —
+    error "duration_suspect" with the PendingTrack — so a good file is never
+    replaced by a wrong one. Playlists, likes and plays survive the swap.
     """
-    from datetime import datetime  # noqa: PLC0415
-
-    from music_manager.core.models import Track  # noqa: PLC0415
     from music_manager.pipeline.importer import (  # noqa: PLC0415
-        cleanup_covers,
-        download_cover,
+        discard_pending,
+        download_first_usable,
+        is_duration_suspect,
+        make_pending,
+        search_candidates,
     )
-    from music_manager.services.apple import delete_tracks, import_file  # noqa: PLC0415
-    from music_manager.services.tagger import tag_audio_file  # noqa: PLC0415
-    from music_manager.services.youtube import download_track, search_by_isrc  # noqa: PLC0415
 
     entry = tracks_store.all().get(apple_id)
     if not entry:
         return ModifyResult(error="track_not_found")
 
-    isrc = entry.get("isrc", "")
-    if not isrc:
+    isrc = clean_isrc(entry.get("isrc"))
+    if not isrc:  # missing or malformed: never sent to a Deezer URL
         return ModifyResult(error="no_isrc")
 
     # Build Track: use stored data, enrich from Deezer if incomplete
@@ -238,61 +250,39 @@ def redownload_audio(
             track = build_track(data, album_data)
         else:
             track = Track.from_dict(entry)
+    track.isrc = isrc
 
-    # YouTube search by stored ISRC
     if on_status:
         on_status("downloading")
 
-    candidates = search_by_isrc(isrc)
+    candidates, _ = search_candidates(track)
     if not candidates:
         return ModifyResult(error="youtube_failed")
 
-    try:
-        dl_path, _ = download_track(candidates[0]["url"], paths.tmp_dir)
-    except RuntimeError:
+    dl_path, actual_duration, used_index, _ = download_first_usable(candidates, paths.tmp_dir)
+    if dl_path is None:
         return ModifyResult(error="youtube_download_failed")
 
-    # Cover + Tag
-    cover_path = download_cover(track, paths, albums_store)
-    tag_audio_file(dl_path, track, cover_path=cover_path)
+    if is_duration_suspect(actual_duration, track.duration):
+        pending = make_pending(
+            track,
+            "duration_suspect",
+            track.title,
+            track.artist,
+            track.album,
+            dl_path=dl_path,
+            actual_duration=actual_duration,
+            youtube_candidates=[
+                candidate for index, candidate in enumerate(candidates) if index != used_index
+            ],
+        )
+        discard_pending(pending)  # the modify screen has no listening step
+        log_event("redownload_duration_suspect", apple_id=apple_id, actual=actual_duration)
+        return ModifyResult(error="duration_suspect", pending=pending)
 
-    # Import into Apple Music
     if on_status:
         on_status("importing")
-
-    try:
-        new_apple_id = import_file(dl_path)
-    except RuntimeError:
-        return ModifyResult(error="import_failed")
-
-    # Update store
-    track.apple_id = new_apple_id
-    track.status = "done"
-    track.origin = "imported"
-    track.imported_at = datetime.now().isoformat(timespec="seconds")
-    tracks_store.add(new_apple_id, track.to_dict())
-
-    # Delete old — only if new apple_id differs
-    # Remove from store FIRST so crash between steps doesn't leave zombie entry
-    if new_apple_id != apple_id:
-        if on_status:
-            on_status("deleting_old")
-        tracks_store.remove(apple_id)
-        delete_tracks([apple_id])
-
-    tracks_store.save()
-
-    # Cleanup
-    import os  # noqa: PLC0415
-
-    if dl_path:
-        try:
-            os.remove(dl_path)
-        except OSError:
-            pass
-    cleanup_covers(paths.tmp_dir)
-
-    return ModifyResult(success=True)
+    return _replace_with_download(apple_id, track, dl_path, tracks_store, albums_store, paths)
 
 
 def replace_audio_url(
@@ -303,18 +293,16 @@ def replace_audio_url(
     paths: Paths,
     on_status: Callable[[str], None] | None = None,
 ) -> ModifyResult:
-    """Replace audio with a manual YouTube URL. Keeps same metadata."""
-    from music_manager.services.apple import (  # noqa: PLC0415
-        delete_tracks,
-        import_file,
-    )
+    """Replace audio with a manual YouTube URL. Keeps same metadata.
+
+    The user picked this video: no duration check. Playlists, likes and
+    plays survive the swap; any failure leaves the old track as it was.
+    """
     from music_manager.services.resolver import (  # noqa: PLC0415
         build_track,
         deezer_get,
-        download_cover_file,
         fetch_album_with_cover,
     )
-    from music_manager.services.tagger import tag_audio_file  # noqa: PLC0415
     from music_manager.services.youtube import download_track  # noqa: PLC0415
 
     entry = tracks_store.all().get(apple_id)
@@ -326,10 +314,8 @@ def replace_audio_url(
 
     # Build Track: stored data or resolve via ISRC (single API call)
     deezer_id = entry.get("deezer_id", 0) or 0
-    isrc = entry.get("isrc", "")
+    isrc = clean_isrc(entry.get("isrc"))
     if deezer_id and entry.get("album_id"):
-        from music_manager.core.models import Track  # noqa: PLC0415
-
         track = Track.from_dict(entry)
     else:
         data = deezer_get(f"/track/isrc:{isrc}") if isrc else None
@@ -349,45 +335,9 @@ def replace_audio_url(
     except RuntimeError:
         return ModifyResult(error="youtube_download_failed")
 
-    # Tag with existing metadata
-    cover_path = download_cover_file(track.cover_url, paths.tmp_dir, f"cover_{track.album_id}")
-    tag_audio_file(dl_path, track, cover_path=cover_path)
-
     if on_status:
         on_status("importing")
-
-    try:
-        new_apple_id = import_file(dl_path)
-    except RuntimeError:
-        return ModifyResult(error="import_failed")
-
-    # Update store
-    from datetime import datetime  # noqa: PLC0415
-
-    track.apple_id = new_apple_id
-    track.status = "done"
-    track.origin = "imported"
-    track.imported_at = datetime.now().isoformat(timespec="seconds")
-    tracks_store.add(new_apple_id, track.to_dict())
-
-    # Delete old — only if new apple_id differs
-    if new_apple_id != apple_id:
-        if on_status:
-            on_status("deleting_old")
-        delete_tracks([apple_id])
-        tracks_store.remove(apple_id)
-
-    # Cleanup
-    import os  # noqa: PLC0415
-
-    for path in (dl_path, cover_path):
-        if path:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-
-    return ModifyResult(success=True)
+    return _replace_with_download(apple_id, track, dl_path, tracks_store, albums_store, paths)
 
 
 def change_cover_track(
@@ -404,7 +354,7 @@ def change_cover_track(
     if not cover_path:
         return ModifyResult(error="cover_download_failed")
 
-    set_artwork(apple_id, cover_path)
+    artwork_set = set_artwork(apple_id, cover_path)
 
     import os  # noqa: PLC0415
 
@@ -413,6 +363,8 @@ def change_cover_track(
     except OSError:
         pass
 
+    if not artwork_set:
+        return ModifyResult(error="apple_artwork_failed")
     return ModifyResult(success=True)
 
 
@@ -432,7 +384,8 @@ def edit_metadata_track(
     if not entry:
         return ModifyResult(error="track_not_found")
 
-    update_track(apple_id, fields)
+    if not update_track(apple_id, fields):
+        return ModifyResult(error="apple_update_failed")
 
     # Update tracks.json via store (sets dirty flag + re-indexes)
     tracks_store.update(apple_id, fields)
@@ -458,9 +411,11 @@ def change_album_edition(
     from music_manager.core.normalize import normalize, prepare_title  # noqa: PLC0415
     from music_manager.pipeline.importer import (  # noqa: PLC0415
         cleanup_covers,
+        discard_pending,
         import_resolved_track,
     )
-    from music_manager.services.apple import delete_tracks  # noqa: PLC0415
+    from music_manager.pipeline.swap import finish_swap  # noqa: PLC0415
+    from music_manager.services.apple import PlaylistInfo, read_playlists  # noqa: PLC0415
     from music_manager.services.resolver import (  # noqa: PLC0415
         build_track,
         deezer_get,
@@ -493,6 +448,10 @@ def change_album_edition(
     skipped = 0
     unmatched: list[TrackMatch] = []
     metadata_only_ids: list[str] = []
+    # Read once, on the first real replacement (metadata-only changes don't
+    # need them); finish_swap keeps the list current after each swap.
+    playlists: list[PlaylistInfo] | None = None
+    playlists_read = False
 
     for i, local in enumerate(album_tracks):
         if on_progress:
@@ -564,27 +523,35 @@ def change_album_edition(
                 apple_fields["disk_number"] = int(updates["disk_number"])
             if updates.get("total_tracks") is not None:
                 apple_fields["total_tracks"] = int(updates["total_tracks"])
-            if apple_fields:
-                update_tracks_batch({local.apple_id: apple_fields})
+            if apple_fields and not update_tracks_batch({local.apple_id: apple_fields}):
+                log_event("edition_metadata_apple_failed", apple_id=local.apple_id)
             metadata_only_ids.append(local.apple_id)
             skipped += 1
             continue
 
-        # Different ISRC → import the replacement before removing the source.
-        # The importer does not deduplicate here, so deleting first only made
-        # a failed YouTube/Apple Music import permanently lose the original.
+        # Different ISRC → swap: import the replacement, move it into the
+        # original's playlists, then delete the original. Any failure keeps
+        # the original (playlists unreadable → nothing imported at all).
+        if not playlists_read:
+            playlists = read_playlists()
+            playlists_read = True
+        if playlists is None:
+            log_event("edition_swap_skipped", apple_id=local.apple_id, reason="playlists")
+            skipped += 1
+            continue
         track = build_track(full, album_data)
         pending = import_resolved_track(track, paths, tracks_store, albums_store)
         if pending:
+            discard_pending(pending)  # duration_suspect holds a download: never leak it
             skipped += 1
             continue
 
-        # A successful import is now present in tracks.json. Only then remove
-        # the original Apple Music item and its old store entry.
-        if track.apple_id and track.apple_id != local.apple_id:
-            tracks_store.remove(local.apple_id)
-            delete_tracks([local.apple_id])
-        imported += 1
+        if finish_swap(
+            local.apple_id, track.apple_id, playlists, tracks_store, paths.discovery_path
+        ).ok:
+            imported += 1
+        else:
+            skipped += 1
 
     _apply_edition_cover(metadata_only_ids, album_data, tracks_store, paths)
     cleanup_covers(paths.tmp_dir)
@@ -597,6 +564,67 @@ def change_album_edition(
         return ModifyResult(success=True)
 
     return ModifyResult(success=True, unmatched=unmatched)
+
+
+def _replace_with_download(
+    old_apple_id: str,
+    track: Track,
+    dl_path: str,
+    tracks_store: Tracks,
+    albums_store: Albums,
+    paths: Paths,
+) -> ModifyResult:
+    """Tag ``dl_path`` with ``track`` and swap it in for ``old_apple_id``.
+
+    The download and the cover are always cleaned up (the download is kept
+    only when Apple Music references it in place).
+    """
+    from datetime import datetime  # noqa: PLC0415
+
+    from music_manager.pipeline.importer import (  # noqa: PLC0415
+        discard_imported_download,
+        download_cover,
+    )
+    from music_manager.pipeline.swap import swap_track  # noqa: PLC0415
+    from music_manager.services.tagger import tag_audio_file  # noqa: PLC0415
+
+    cover_path = ""
+    swap_ok = False
+    new_apple_id = ""
+    error = "import_failed"
+    try:
+        cover_path = download_cover(track, paths, albums_store)
+        if not tag_audio_file(dl_path, track, cover_path=cover_path):
+            log_event("tag_failed", title=track.title, artist=track.artist, path=dl_path)
+        track.status = "done"
+        track.origin = "imported"
+        track.imported_at = datetime.now().isoformat(timespec="seconds")
+        swap = swap_track(
+            old_apple_id, dl_path, track.to_dict(), tracks_store, paths.discovery_path
+        )
+        swap_ok, new_apple_id, error = swap.ok, swap.new_apple_id, swap.error
+        if swap_ok:
+            tracks_store.save()
+    finally:
+        if swap_ok:
+            discard_imported_download(new_apple_id, dl_path)
+        else:
+            _remove_file(dl_path)
+        _remove_file(cover_path)
+    if not swap_ok:
+        return ModifyResult(error=error)
+    return ModifyResult(success=True)
+
+
+def _remove_file(path: str) -> None:
+    """Delete a temp file, ignoring absence."""
+    import os  # noqa: PLC0415
+
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def _apply_edition_cover(
@@ -625,7 +653,8 @@ def _apply_edition_cover(
             file_path = entry.get("file_path", "")
             if file_path and os.path.isfile(file_path):
                 write_cover(file_path, cover_path)
-        set_artwork_batch(apple_ids, cover_path)
+        if not set_artwork_batch(apple_ids, cover_path):
+            log_event("edition_cover_apple_failed", count=len(apple_ids))
     finally:
         try:
             os.unlink(cover_path)
@@ -639,8 +668,8 @@ def change_cover_album(
     paths: Paths,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> ModifyResult:
-    """Change cover art on all tracks in an album."""
-    from music_manager.services.apple import set_artwork  # noqa: PLC0415
+    """Change cover art on all tracks in an album (one AppleScript call)."""
+    from music_manager.services.apple import set_artwork_batch  # noqa: PLC0415
     from music_manager.services.resolver import download_cover_file  # noqa: PLC0415
 
     cover_path = download_cover_file(cover_url, paths.tmp_dir, "cover_album_modify")
@@ -648,10 +677,9 @@ def change_cover_album(
         return ModifyResult(error="cover_download_failed")
 
     total = len(album_tracks)
-    for i, track in enumerate(album_tracks):
-        if on_progress:
-            on_progress(i, total)
-        set_artwork(track.apple_id, cover_path)
+    if on_progress:
+        on_progress(0, total)
+    artwork_set = set_artwork_batch([track.apple_id for track in album_tracks], cover_path)
 
     if on_progress:
         on_progress(total, total)
@@ -663,6 +691,8 @@ def change_cover_album(
     except OSError:
         pass
 
+    if not artwork_set:
+        return ModifyResult(error="apple_artwork_failed")
     return ModifyResult(success=True)
 
 
@@ -671,15 +701,16 @@ def edit_metadata_album(
     fields: dict,
     tracks_store: Tracks,
 ) -> ModifyResult:
-    """Update metadata fields on all tracks in an album."""
-    from music_manager.services.apple import update_track  # noqa: PLC0415
+    """Update metadata fields on all tracks in an album (one AppleScript call)."""
+    from music_manager.services.apple import update_tracks_batch  # noqa: PLC0415
 
     if not fields:
         return ModifyResult(error="no_fields")
 
+    if not update_tracks_batch({track.apple_id: dict(fields) for track in album_tracks}):
+        return ModifyResult(error="apple_update_failed")
     for track in album_tracks:
-        update_track(track.apple_id, fields)
-        tracks_store.update(track.apple_id, fields)
+        tracks_store.update(track.apple_id, dict(fields))
 
     return ModifyResult(success=True)
 

@@ -87,6 +87,31 @@ class TestTagAudioFile:
         assert calls["----:com.apple.iTunes:ISRC"] == [b"USRC17607839"]
         assert calls["rtng"] == [0]  # explicit=False → 0
 
+    @pytest.mark.parametrize(
+        ("track_number", "total_tracks", "expected"),
+        [
+            ("", "", None),
+            ("abc", 12, None),
+            ("3", "", [(3, 0)]),
+            (4, None, [(4, 0)]),
+            (0, 9, None),
+        ],
+    )
+    @patch("mutagen.mp4.MP4")
+    def test_malformed_track_numbers_never_crash(
+        self, mock_mp4_cls: MagicMock, track_number: object, total_tracks: object, expected: object
+    ) -> None:
+        """Regression: int("") raised ValueError → tagging aborted, .tmp leaked."""
+        audio = MagicMock()
+        mock_mp4_cls.return_value = audio
+
+        track = _make_track(track_number=track_number, total_tracks=total_tracks, disk_number="")
+        assert tag_audio_file("/fake/song.m4a", track) is True
+
+        calls = {c[0][0]: c[0][1] for c in audio.__setitem__.call_args_list}
+        assert calls.get("trkn") == expected
+        assert "disk" not in calls
+
     @patch("mutagen.mp4.MP4")
     def test_explicit_true_sets_rtng_1(self, mock_mp4_cls: MagicMock) -> None:
         """explicit=True writes rtng=[1]."""
@@ -420,21 +445,24 @@ class TestStripYoutubeTags:
         audio.tags = None
         mock_file.return_value = audio
 
-        strip_youtube_tags("/music/track.mp3")  # Should not raise
+        assert strip_youtube_tags("/music/track.mp3") is None  # Should not raise
+        audio.save.assert_not_called()
 
     @patch("mutagen.File")
     def test_handles_none_file(self, mock_file: MagicMock) -> None:
         """Does not crash when mutagen.File returns None."""
         mock_file.return_value = None
 
-        strip_youtube_tags("/music/track.mp3")  # Should not raise
+        assert strip_youtube_tags("/music/track.mp3") is None  # Should not raise
+        mock_file.assert_called_once_with("/music/track.mp3")
 
     @patch("mutagen.File")
     def test_handles_exception_silently(self, mock_file: MagicMock) -> None:
         """Exceptions are swallowed (best-effort)."""
         mock_file.side_effect = Exception("cannot read file")
 
-        strip_youtube_tags("/music/track.mp3")  # Should not raise
+        assert strip_youtube_tags("/music/track.mp3") is None  # Should not raise
+        mock_file.assert_called_once_with("/music/track.mp3")
 
 
 # ══════════════════════════════════════════════════════════════════════════════

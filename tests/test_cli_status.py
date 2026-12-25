@@ -31,3 +31,36 @@ def test_read_status_returns_idle_on_non_dict_payload(tmp_path: Path) -> None:
     path = tmp_path / "widget_status.json"
     path.write_text("[1, 2, 3]")
     assert read_status(str(path)) == {"status": "idle"}
+
+
+# ── liveness ────────────────────────────────────────────────────────────────
+
+
+def test_running_without_lock_holder_reads_as_crashed(tmp_path: Path) -> None:
+    from music_manager.cli.status import with_liveness  # noqa: PLC0415
+
+    lock_path = str(tmp_path / ".widget.lock")
+    for state in ("running", "starting"):
+        result = with_liveness({"status": state, "run_id": "r1"}, lock_path)
+        assert result["status"] == "crashed"
+        assert result["previous_status"] == state
+        assert result["run_id"] == "r1"
+
+
+def test_running_with_lock_held_stays_running(tmp_path: Path) -> None:
+    from music_manager.cli.lock import acquire_lock, release_lock  # noqa: PLC0415
+    from music_manager.cli.status import with_liveness  # noqa: PLC0415
+
+    lock_path = str(tmp_path / ".widget.lock")
+    assert acquire_lock(lock_path)
+    try:
+        assert with_liveness({"status": "running"}, lock_path)["status"] == "running"
+    finally:
+        release_lock(lock_path)
+
+
+def test_final_states_untouched(tmp_path: Path) -> None:
+    from music_manager.cli.status import with_liveness  # noqa: PLC0415
+
+    for state in ("done", "cancelled", "error", "blocked", "idle"):
+        assert with_liveness({"status": state}, str(tmp_path / "x"))["status"] == state

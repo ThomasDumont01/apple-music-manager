@@ -62,3 +62,43 @@ def test_dispatcher_routes_to_play_playlist() -> None:
         code = dispatch(["play-playlist", "Chill"])
     mock_main.assert_called_once_with(["Chill"])
     assert code == 0
+
+
+def test_play_playlist_by_persistent_id(capsys: pytest.CaptureFixture) -> None:
+    """Découverte is played by persistent ID (a user playlist may share its name)."""
+    with patch("music_manager.cli.play_playlist.run_applescript", return_value="") as mock_script:
+        code = play_playlist.main(["--persistent-id", "abcdef0123456789"])
+    assert code == 0
+    assert json.loads(capsys.readouterr().out) == {"status": "ok"}
+    script = mock_script.call_args[0][0]
+    assert 'first user playlist whose persistent ID is "ABCDEF0123456789"' in script
+    assert "play pl" in script
+
+
+@pytest.mark.parametrize(
+    "bad_id", ["", "ABCDEF012345678", "ABCDEF01234567890", 'ABCDEF01234567"9', "GHIJKL0123456789"]
+)
+def test_play_playlist_rejects_invalid_persistent_id(
+    bad_id: str, capsys: pytest.CaptureFixture
+) -> None:
+    """Security: only 16 hex digits ever reach AppleScript."""
+    with patch("music_manager.cli.play_playlist.run_applescript") as mock_script:
+        play_playlist.main(["--persistent-id", bad_id])
+    assert json.loads(capsys.readouterr().out) == {"error": "invalid_persistent_id"}
+    mock_script.assert_not_called()
+
+
+def test_play_playlist_name_and_persistent_id_together_refused(
+    capsys: pytest.CaptureFixture,
+) -> None:
+    with patch("music_manager.cli.play_playlist.run_applescript") as mock_script:
+        play_playlist.main(["Chill", "--persistent-id", "ABCDEF0123456789"])
+    assert json.loads(capsys.readouterr().out) == {"error": "name_and_persistent_id"}
+    mock_script.assert_not_called()
+
+
+def test_play_playlist_without_any_target_is_empty_name(capsys: pytest.CaptureFixture) -> None:
+    with patch("music_manager.cli.play_playlist.run_applescript") as mock_script:
+        play_playlist.main([])
+    assert json.loads(capsys.readouterr().out) == {"error": "empty_name"}
+    mock_script.assert_not_called()

@@ -43,18 +43,12 @@ def identify_library(
     """
     import time  # noqa: PLC0415
 
-    from music_manager.core.io import load_json  # noqa: PLC0415
+    from music_manager.core.config import ignored_track_key, load_ignored_tracks  # noqa: PLC0415
     from music_manager.core.logger import log_event  # noqa: PLC0415
 
     result = IdentifyResult()
 
-    # Load ignored tracks
-    ignored_tracks: set[str] = set()
-    if preferences_path:
-        prefs = load_json(preferences_path)
-        raw = prefs.get("ignored_tracks", [])
-        if isinstance(raw, list):
-            ignored_tracks = set(raw)
+    ignored_tracks = load_ignored_tracks(preferences_path)
 
     # ── Phase 1: scan mutagen (incremental) ──────────────
     t0 = time.perf_counter()
@@ -70,7 +64,7 @@ def identify_library(
         (apple_id, entry)
         for apple_id, entry in tracks_store.all().items()
         if not entry.get("deezer_id")
-        and f"{entry.get('title') or ''}::{entry.get('artist') or ''}" not in ignored_tracks
+        and ignored_track_key(entry.get("title"), entry.get("artist")) not in ignored_tracks
     ]
 
     if on_progress:
@@ -150,9 +144,11 @@ def confirm_track(
     update_data: dict = {
         "deezer_id": deezer_id,
         "album_id": deezer_track.get("album_id", 0),
-        "isrc": deezer_track.get("isrc", ""),
-        "cover_url": deezer_track.get("cover_url", ""),
     }
+    # Never blank a known value with an empty one from a partial payload
+    for field_name in ("isrc", "cover_url"):
+        if deezer_track.get(field_name):
+            update_data[field_name] = deezer_track[field_name]
 
     if deezer_id and albums_store:
         from music_manager.services.resolver import resolve_by_id  # noqa: PLC0415

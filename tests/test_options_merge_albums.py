@@ -6,7 +6,6 @@ from unittest.mock import patch
 from music_manager.core.config import Paths
 from music_manager.options.merge_albums import (
     AlbumMergeCandidate,
-    find_album_merge_candidates,
     find_album_merge_scan,
     merge_album_candidates,
 )
@@ -87,7 +86,7 @@ def _stores(tmp_path: Path) -> tuple[Tracks, Albums]:
 def test_finds_single_that_belongs_to_partial_full_album(tmp_path: Path) -> None:
     tracks, albums = _stores(tmp_path)
 
-    candidates = find_album_merge_candidates(tracks, albums)
+    candidates = find_album_merge_scan(tracks, albums).candidates
 
     assert len(candidates) == 1
     candidate = candidates[0]
@@ -127,7 +126,7 @@ def test_finds_track_from_large_release_when_only_one_track_is_local(tmp_path: P
         },
     )
 
-    candidates = find_album_merge_candidates(tracks, albums)
+    candidates = find_album_merge_scan(tracks, albums).candidates
 
     candidate = next(item for item in candidates if item.apple_id == "EP_COLORS")
     assert candidate.source_album == "Badlands (Anniversary Edition)"
@@ -171,7 +170,8 @@ def test_does_not_offer_track_from_source_with_more_than_three_local_tracks(
             },
         )
 
-    candidates = find_album_merge_candidates(tracks, albums)
+    with patch(f"{_PATCH}.get_album_tracklist", return_value=[]):
+        candidates = find_album_merge_scan(tracks, albums).candidates
 
     assert all(item.apple_id != "LONG_EP_COLORS" for item in candidates)
 
@@ -394,7 +394,7 @@ def test_does_not_offer_merge_when_target_already_has_same_recording(tmp_path: P
         },
     )
 
-    assert find_album_merge_candidates(tracks, albums) == []
+    assert find_album_merge_scan(tracks, albums).candidates == []
 
 
 @patch(f"{_PATCH}.change_album_edition", return_value=ModifyResult(success=True))

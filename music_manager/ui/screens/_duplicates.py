@@ -4,9 +4,8 @@ from typing import TYPE_CHECKING
 
 from textual import work
 
-from music_manager.ui.render import render_sub_header
-from music_manager.ui.styles import CHECK
-from music_manager.ui.text import HELP_BACK
+from music_manager.ui.render import status, tool_header
+from music_manager.ui.text import HELP_BACK, HELP_WORKING
 
 if TYPE_CHECKING:
     from music_manager.ui.screens._protocol import MenuScreenProto
@@ -51,14 +50,12 @@ class DuplicatesMixin(_MixinBase):
 
         if not groups and not pl_groups:
             self._view = "summary"
-            self._set_header(render_sub_header(DUP_TITLE))
-            from rich.text import Text as RichText  # noqa: PLC0415
-
-            body = RichText()
-            body.append(f"\n  {CHECK}  ", style="green")
-            body.append(f"{DUP_NONE_FOUND if has_identified else DUP_NO_IDENTIFIED}\n")
-            self._set_body(body)
-            self._set_help(HELP_BACK, with_newline=False)
+            self._set_header(lambda: tool_header(DUP_TITLE))
+            if has_identified:
+                self._set_body(lambda: status("success", DUP_NONE_FOUND))
+            else:
+                self._set_body(lambda: status("skip", DUP_NO_IDENTIFIED))
+            self._set_help(HELP_BACK)
             return
 
         self._dup_groups = groups
@@ -116,9 +113,9 @@ class DuplicatesMixin(_MixinBase):
         actions = [DUP_SKIP, DUP_IGNORE]
 
         self._dup_actions = actions
-        self._set_header(render_sub_header(DUP_TITLE))
+        self._set_header(lambda: tool_header(DUP_TITLE))
         self._set_body(
-            render_duplicate_group(
+            lambda: render_duplicate_group(
                 group,
                 best_idx,
                 self._dup_cursor,
@@ -142,7 +139,7 @@ class DuplicatesMixin(_MixinBase):
 
         group = self._dup_groups[self._dup_idx]
         self._set_body(
-            render_duplicate_group(
+            lambda: render_duplicate_group(
                 group,
                 self._dup_best[self._dup_idx],
                 self._dup_cursor,
@@ -221,8 +218,8 @@ class DuplicatesMixin(_MixinBase):
         from music_manager.ui.render import render_modify_status  # noqa: PLC0415
 
         self._view = "dup_removing"
-        self._set_body(render_modify_status(message))
-        self._set_help("")
+        self._set_body(lambda: render_modify_status(message))
+        self._set_help(HELP_WORKING)
 
     def _dup_advance(self) -> None:
         """Move to next group after keep/ignore."""
@@ -281,9 +278,9 @@ class DuplicatesMixin(_MixinBase):
         group = self._dup_pl_groups[self._dup_pl_idx]
         actions = [DUP_PL_DEDUPE, DUP_SKIP]
         self._dup_pl_actions = actions
-        self._set_header(render_sub_header(DUP_TITLE))
+        self._set_header(lambda: tool_header(DUP_TITLE))
         self._set_body(
-            render_playlist_duplicate_group(
+            lambda: render_playlist_duplicate_group(
                 group,
                 self._dup_pl_cursor,
                 self._dup_pl_idx + 1,
@@ -305,7 +302,7 @@ class DuplicatesMixin(_MixinBase):
 
         group = self._dup_pl_groups[self._dup_pl_idx]
         self._set_body(
-            render_playlist_duplicate_group(
+            lambda: render_playlist_duplicate_group(
                 group,
                 self._dup_pl_cursor,
                 self._dup_pl_idx + 1,
@@ -350,8 +347,8 @@ class DuplicatesMixin(_MixinBase):
         from music_manager.ui.render import render_modify_status  # noqa: PLC0415
 
         self._view = "dup_pl_removing"
-        self._set_body(render_modify_status(message))
-        self._set_help("")
+        self._set_body(lambda: render_modify_status(message))
+        self._set_help(HELP_WORKING)
 
     def _dup_pl_advance(self) -> None:
         """Move to next playlist group after dedupe."""
@@ -369,14 +366,14 @@ class DuplicatesMixin(_MixinBase):
 
         log_event("duplicates_complete", **self._dup_result)
         self._view = "summary"
-        self._set_header(render_sub_header(DUP_TITLE))
+        self._set_header(lambda: tool_header(DUP_TITLE))
         self._set_body(
-            render_duplicates_summary(
+            lambda: render_duplicates_summary(
                 self._dup_result["removed"],
                 self._dup_result["skipped"],
                 self._dup_result["ignored"],
                 self._dup_result["playlist_removed"],
             )
         )
-        self._set_help(HELP_BACK, with_newline=False)
+        self._set_help(HELP_BACK)
         self._save_all()

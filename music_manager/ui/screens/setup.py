@@ -2,30 +2,28 @@
 
 from rich.text import Text
 from textual import work
-from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Vertical
-from textual.screen import Screen
-from textual.widgets import Static
 
-from music_manager.ui.styles import BLUE, CHECK
+from music_manager.ui.render import header, progress, stack, status
+from music_manager.ui.screens._base import BaseScreen
 from music_manager.ui.text import (
+    HELP_SETUP,
     HELP_SETUP_DONE,
+    SETUP_DETECTED,
+    SETUP_IDENTIFIED,
     SETUP_RESOLVE_ISRC,
     SETUP_SCAN_ISRC,
     SETUP_SCAN_LIBRARY,
     SETUP_TITLE,
+    SETUP_TO_IDENTIFY,
+    plural,
 )
 
 # ── Screen ──────────────────────────────────────────────────────────────────
 
 
-class SetupScreen(Screen):
+class SetupScreen(BaseScreen):
     """First launch: scan iTunes library, read ISRCs, save baseline."""
-
-    DEFAULT_CSS = """
-    SetupScreen { layout: vertical; overflow-y: auto; }
-    """
 
     BINDINGS = [
         Binding("enter", "continue", "Continue", show=False),
@@ -37,65 +35,27 @@ class SetupScreen(Screen):
         self._tracks_total = 0
         self._isrc_count = 0
         self._resolved_count = 0
-        self._done_lines: list[Text] = []  # completed progress bars (frozen)
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="menu-content"):
-            yield Static("", id="menu-header")
-            yield Static("", id="menu-body")
-            yield Static("", id="menu-help")
+        self._done_lines: list[Text] = []  # completed progress blocks (frozen)
 
     def on_mount(self) -> None:
         """Start setup in background."""
-        self._set_header(Text(SETUP_TITLE, style=f"bold {BLUE}"))
-        self._set_help("")
-        self._set_body(Text(""))
+        super().on_mount()
+        self._set_header(lambda: header(SETUP_TITLE))
+        self._set_help(HELP_SETUP)
+        self._set_body(lambda: Text(""))
         self._run_setup()
 
-    # ── Widget updaters ────────────────────────────────────────────────────
-
-    def _set_header(self, content) -> None:
-        self.query_one("#menu-header", Static).update(content)
-
-    def _set_body(self, content) -> None:
-        self.query_one("#menu-body", Static).update(content)
-
-    def _set_help(self, text: str) -> None:
-        from music_manager.ui.render import render_help  # noqa: PLC0415
-
-        self.query_one("#menu-help", Static).update(render_help(text, with_newline=False))
-
     def _render_progress(self, label: str, current: int, total: int) -> None:
-        """Render: frozen done lines + current live progress bar."""
-        body = Text()
-
-        # Frozen completed bars
+        """Render: frozen done blocks + current live progress block."""
+        blocks: list[Text | None] = []
         for line in self._done_lines:
-            body.append_text(line)
-            body.append("\n")
-
-        # Current live bar
-        pct = current / total if total else 0
-        bar_width = 30
-        filled = int(bar_width * pct)
-        bar = "█" * filled + "░" * (bar_width - filled)
-
-        padded = label.ljust(24)
-        body.append(f"  {padded}  ", style="dim")
-        body.append(f"[{bar}]", style=f"bold {BLUE}")
-        body.append(f"  {current}/{total}", style="dim")
-
-        self._set_body(body)
+            blocks.extend([line, Text()])
+        blocks.append(progress(label, current, total))
+        self._set_body(lambda: stack(*blocks))
 
     def _freeze_progress(self, label: str, total: int) -> None:
-        """Freeze a completed progress bar (full bar at 100%)."""
-        bar = "█" * 30
-        line = Text()
-        padded = label.ljust(24)
-        line.append(f"  {padded}  ", style="dim")
-        line.append(f"[{bar}]", style=f"bold {BLUE}")
-        line.append(f"  {total}/{total}", style="dim")
-        self._done_lines.append(line)
+        """Freeze a completed phase as a success status line."""
+        self._done_lines.append(status("success", label, str(total)))
 
     # ── Setup worker ───────────────────────────────────────────────────────
 
@@ -222,24 +182,15 @@ class SetupScreen(Screen):
         """Setup complete — append summary below frozen progress bars."""
         self._state = "done"
 
-        body = Text()
-
-        # Frozen progress bars
-        for line in self._done_lines:
-            body.append_text(line)
-            body.append("\n")
-
-        # Summary below
-        body.append("\n")
-        body.append(f"  {CHECK}  ", style="green")
-        body.append(f"{self._tracks_total} pistes détectées\n")
+        lines: list[Text | None] = list(self._done_lines)
+        lines.append(Text())
+        lines.append(status("success", SETUP_DETECTED.format(count=self._tracks_total)))
         if self._resolved_count:
-            body.append(f"  {CHECK}  ", style="green")
-            body.append(f"{self._resolved_count} identifiée(s) sur Deezer\n")
+            lines.append(status("success", plural(self._resolved_count, SETUP_IDENTIFIED)))
         unresolved = self._tracks_total - self._resolved_count
         if unresolved:
-            body.append(f"  {CHECK}  ", style="green")
-            body.append(f"{unresolved} à identifier\n")
+            lines.append(status("info", SETUP_TO_IDENTIFY.format(count=unresolved)))
+        body = stack(*lines)
 
         self._set_body(body)
         self._set_help(HELP_SETUP_DONE)

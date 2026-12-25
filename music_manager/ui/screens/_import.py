@@ -17,10 +17,25 @@ from music_manager.ui.render import (
     render_import_header,
     render_import_line,
     render_playlist_result,
+    stack,
+    status,
+    summary,
 )
 from music_manager.ui.screens._core import _ImportCancelled
-from music_manager.ui.styles import CHECK
-from music_manager.ui.text import HELP_BACK, HELP_IMPORT, HELP_REVIEW_START
+from music_manager.ui.text import (
+    HELP_BACK,
+    HELP_IMPORT,
+    HELP_QUEUE_NEXT,
+    HELP_REVIEW_START,
+    HELP_WORKING,
+    IMPORT_CANCEL_QUESTION,
+    IMPORT_CANCELLED,
+    IMPORT_CSV_EMPTY,
+    IMPORT_FAILED,
+    PROMPT_IMPORT_CANCEL,
+    SUMMARY_EXISTING,
+    SUMMARY_NO_ACTION,
+)
 
 if TYPE_CHECKING:
     from music_manager.ui.screens._protocol import MenuScreenProto
@@ -91,20 +106,16 @@ class ImportMixin(_MixinBase):
         from music_manager.core.logger import log_event  # noqa: PLC0415
 
         log_event("playlist_sync", playlist=csv_name, added=pl_added, already=pl_already)
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        body = RichText()
-        body.append_text(render_playlist_result(csv_name, pl_added, pl_already))
-        self._set_body(body)
+        self._set_body(lambda: render_playlist_result(csv_name, pl_added, pl_already))
         self._view = "summary"
 
         if self._import_queue and self._import_queue_idx + 1 < len(self._import_queue):
             self._import_queue_idx += 1
-            self._set_help("⏎  CSV suivant    esc  retour au menu", with_newline=False)
+            self._set_help(HELP_QUEUE_NEXT)
             self._view = "queue_next"
         else:
             self._import_queue = []
-            self._set_help(HELP_BACK, with_newline=False)
+            self._set_help(HELP_BACK)
 
     def _skip_to_next_in_queue(self) -> None:
         """Skip current CSV in queue and move to next (or return to menu)."""
@@ -124,15 +135,10 @@ class ImportMixin(_MixinBase):
             if self._import_queue:
                 self._skip_to_next_in_queue()
                 return
-            from rich.text import Text as RichText  # noqa: PLC0415
-
-            self._set_header(render_import_header(csv_name, 0))
-            body = RichText()
-            body.append(f"\n  {CHECK}  ", style="green")
-            body.append("CSV vide.\n")
-            self._set_body(body)
+            self._set_header(lambda: render_import_header(csv_name, 0))
+            self._set_body(lambda: status("skip", IMPORT_CSV_EMPTY))
             self._view = "summary"
-            self._set_help(HELP_BACK, with_newline=False)
+            self._set_help(HELP_BACK)
             return
 
         is_playlist = os.path.dirname(os.path.abspath(csv_path)) == (
@@ -140,9 +146,7 @@ class ImportMixin(_MixinBase):
         )
         done = sum(1 for row in rows if self._is_in_library(row))
         if done >= len(rows):
-            from rich.text import Text as RichText  # noqa: PLC0415
-
-            self._set_header(render_import_header(csv_name, len(rows)))
+            self._set_header(lambda: render_import_header(csv_name, len(rows)))
             self._import_csv = csv_path
             self._import_lines = []
 
@@ -150,12 +154,9 @@ class ImportMixin(_MixinBase):
                 # Sync playlist in background, show summary when done
                 self._sync_playlist_all_skipped(csv_path, csv_name, rows)
             else:
-                body = RichText()
-                body.append(f"\n  {CHECK}  ", style="green")
-                body.append(f"{done} existante(s)\n")
-                self._set_body(body)
+                self._set_body(lambda: summary([(done, SUMMARY_EXISTING)], SUMMARY_NO_ACTION))
                 self._view = "summary"
-                self._set_help(HELP_BACK, with_newline=False)
+                self._set_help(HELP_BACK)
             return
 
         self._view = "importing"
@@ -165,10 +166,11 @@ class ImportMixin(_MixinBase):
         self._import_csv = csv_path
         self._import_result = None
         self._import_total = len(rows)
+        self._import_cancel_pending = False
 
-        self._set_header(render_import_header(csv_name, self._import_total))
-        self._set_body(render_import_body(self._import_lines))
-        self._set_help(HELP_IMPORT, with_newline=False)
+        self._set_header(lambda: render_import_header(csv_name, self._import_total))
+        self._set_body(lambda: render_import_body(self._import_lines))
+        self._set_help(HELP_IMPORT)
         from music_manager.core.logger import log_event  # noqa: PLC0415
 
         log_event(
@@ -219,14 +221,14 @@ class ImportMixin(_MixinBase):
 
             result = process_csv(csv_path, paths, tracks_store, albums_store, on_row=on_row)
         except _ImportCancelled:
-            result = ImportResult()
-            self.app.call_from_thread(self._switch_view, "main")
+            self.app.call_from_thread(self._on_import_stopped, "skip", IMPORT_CANCELLED)
             return
         except Exception as exc:  # noqa: BLE001
             from music_manager.core.logger import log_event  # noqa: PLC0415
 
             log_event("import_error", error=str(exc))
-            result = ImportResult()
+            self.app.call_from_thread(self._on_import_stopped, "error", IMPORT_FAILED)
+            return
         finally:
             set_rate_limit_callback(None)
             set_cookies_callback(None)
@@ -235,7 +237,7 @@ class ImportMixin(_MixinBase):
     def _on_import_row(self, idx: int, total: int, title: str, artist: str, status: str) -> None:
         """Update import progress."""
         self._import_lines.append(render_import_line(idx, total, title, artist, status))
-        self._set_body(render_import_body(self._import_lines))
+        self._set_body(lambda: render_import_body(self._import_lines))
         # Scroll to bottom to show latest import line
         try:
             self.query_one("#menu-scroll", ScrollableContainer).scroll_end(animate=False)
@@ -255,8 +257,8 @@ class ImportMixin(_MixinBase):
             msg = RATE_LIMIT_REASON.format(reason=reason, wait=wait)
         else:
             msg = RATE_LIMIT_WAIT.format(wait=wait)
-        self._import_lines.append(Text(f"  ⏳ {msg}", style="yellow"))
-        self._set_body(render_import_body(self._import_lines))
+        self._import_lines.append(status("warning", msg))
+        self._set_body(lambda: render_import_body(self._import_lines))
 
     def _on_import_done(self, result) -> None:
         """Import finished — show summary, then review if pending."""
@@ -267,8 +269,9 @@ class ImportMixin(_MixinBase):
         )
         self._set_body(body)
 
+        self._import_cancel_pending = False
         if result.pending:
-            self._set_help(HELP_REVIEW_START, with_newline=False)
+            self._set_help(HELP_REVIEW_START)
             self._view = "import_done_pending"
         else:
             self._finish_import()
@@ -323,11 +326,45 @@ class ImportMixin(_MixinBase):
         # Queue: if more CSVs to process, auto-advance after brief display
         if self._import_queue and self._import_queue_idx + 1 < len(self._import_queue):
             self._import_queue_idx += 1
-            self._set_help("⏎  CSV suivant    esc  retour au menu", with_newline=False)
+            self._set_help(HELP_QUEUE_NEXT)
             self._view = "queue_next"
         else:
             self._import_queue = []
-            self._set_help(HELP_BACK, with_newline=False)
+            self._set_help(HELP_BACK)
+
+    # ── Cancel ──────────────────────────────────────────────────────────────
+
+    def _ask_import_cancel(self) -> None:
+        """Esc during import: ask in the hint bar, import keeps running."""
+        self._import_cancel_pending = True
+        self._set_prompt(IMPORT_CANCEL_QUESTION, PROMPT_IMPORT_CANCEL)
+
+    def _resume_import(self) -> None:
+        """Dismiss the cancel question; import was never interrupted."""
+        self._import_cancel_pending = False
+        self._set_help(HELP_IMPORT)
+
+    def _confirm_import_cancel(self) -> None:
+        """Cancel confirmed: stop after the current track, keep the summary."""
+        self._import_cancel_pending = False
+        self._cancel_requested = True
+        self._import_queue = []
+        self._set_help(HELP_WORKING)
+
+    def _on_import_stopped(self, kind: str, message: str) -> None:
+        """Import cancelled or crashed: keep the lines already shown + outcome."""
+        self._import_cancel_pending = False
+        self._import_queue = []
+        self._view = "summary"
+        self._return_to = "main"
+        outcome = status(kind, message)
+        body = (
+            stack(render_import_body(self._import_lines), Text(), outcome)
+            if self._import_lines
+            else outcome
+        )
+        self._set_body(body)
+        self._set_help(HELP_BACK)
 
     def _clean_csv_after_review(self) -> None:
         """Re-save CSV: remove rows imported/deleted during review."""

@@ -4,9 +4,20 @@ from typing import TYPE_CHECKING
 
 from textual import work
 
-from music_manager.ui.render import render_help, render_sub_header
-from music_manager.ui.styles import CHECK
-from music_manager.ui.text import HELP_BACK
+from music_manager.ui.render import progress, stack, status, tool_header
+from music_manager.ui.text import (
+    HELP_BACK,
+    HELP_WORKING,
+    MERGE_DONE,
+    MERGE_FAILED,
+    MERGE_META,
+    MERGE_NOT_APPLIED,
+    MERGE_PROGRESS,
+    MERGE_RUNNING,
+    MERGE_SCANNING,
+    MERGE_TITLE,
+    plural,
+)
 
 if TYPE_CHECKING:
     from music_manager.options.merge_albums import AlbumMergeScan
@@ -22,35 +33,18 @@ class MergeAlbumsMixin(_MixinBase):
 
     def _start_merge_albums(self) -> None:
         """Scan the library for verified album merge candidates."""
-        from music_manager.ui.text import MERGE_SCANNING, MERGE_TITLE  # noqa: PLC0415
-
         if not (self._tracks_store and self._albums_store):
             return
         self._return_to = "tools"
         self._view = "merging_scan"
-        self._set_header(render_sub_header(MERGE_TITLE))
-        self._set_body(render_help(f"\n  {MERGE_SCANNING}", with_newline=False))
-        self._set_help("")
+        self._set_header(lambda: tool_header(MERGE_TITLE))
+        self._set_body(lambda: status("busy", MERGE_SCANNING))
+        self._set_help(HELP_WORKING)
         self._scan_album_merges()
 
     def _render_merge_scan_progress(self, current: int, total: int, album: str) -> None:
         """Show progress while album tracklists are checked."""
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.styles import BLUE  # noqa: PLC0415
-        from music_manager.ui.text import MERGE_SCANNING  # noqa: PLC0415
-
-        pct = current / total if total else 0
-        bar_width = 30
-        filled = int(bar_width * pct)
-        bar = "█" * filled + "░" * (bar_width - filled)
-        body = RichText()
-        body.append(f"\n  {MERGE_SCANNING}  ", style="dim")
-        body.append(f"[{bar}]", style=f"bold {BLUE}")
-        body.append(f"  {current}/{total}\n", style="dim")
-        if album:
-            body.append(f"  {album}\n", style="dim")
-        self._set_body(body)
+        self._set_body(lambda: progress(MERGE_SCANNING, current, total, sub=album))
 
     @work(thread=True)
     def _scan_album_merges(self) -> None:
@@ -82,21 +76,15 @@ class MergeAlbumsMixin(_MixinBase):
             MERGE_APPLY,
             MERGE_BACK,
             MERGE_NONE_FOUND,
-            MERGE_TITLE,
         )
 
         candidates = scan.candidates
         related_editions = scan.related_editions
         if not candidates and not related_editions:
-            from rich.text import Text as RichText  # noqa: PLC0415
-
             self._view = "summary"
-            self._set_header(render_sub_header(MERGE_TITLE))
-            body = RichText()
-            body.append(f"\n  {CHECK}  ", style="green")
-            body.append(f"{MERGE_NONE_FOUND}\n")
-            self._set_body(body)
-            self._set_help(HELP_BACK, with_newline=False)
+            self._set_header(lambda: tool_header(MERGE_TITLE))
+            self._set_body(lambda: status("success", MERGE_NONE_FOUND))
+            self._set_help(HELP_BACK)
             return
 
         self._merge_candidates = candidates
@@ -105,7 +93,7 @@ class MergeAlbumsMixin(_MixinBase):
         self._merge_cursor = 0
         self._merge_actions = [MERGE_APPLY, MERGE_BACK] if candidates else [MERGE_BACK]
         self._view = "merging"
-        self._set_header(render_sub_header(f"{MERGE_TITLE}  ({len(candidates)} proposition(s))"))
+        self._set_header(lambda: tool_header(MERGE_TITLE, plural(len(candidates), MERGE_META)))
         self._refresh_merge_body()
         self._set_help(HELP_MERGE)
 
@@ -114,7 +102,7 @@ class MergeAlbumsMixin(_MixinBase):
         from music_manager.ui.render import render_album_merges  # noqa: PLC0415
 
         self._set_body(
-            render_album_merges(
+            lambda: render_album_merges(
                 self._merge_candidates,
                 self._merge_related_editions,
                 self._merge_checks,
@@ -125,7 +113,7 @@ class MergeAlbumsMixin(_MixinBase):
 
     def _merge_select(self) -> None:
         """Toggle a candidate or apply the checked merge operations."""
-        from music_manager.ui.text import MERGE_APPLY, MERGE_TITLE  # noqa: PLC0415
+        from music_manager.ui.text import MERGE_APPLY  # noqa: PLC0415
 
         candidate_count = len(self._merge_candidates)
         if self._merge_cursor < candidate_count:
@@ -148,9 +136,9 @@ class MergeAlbumsMixin(_MixinBase):
             ]
             if selected:
                 self._view = "merging_progress"
-                self._set_header(render_sub_header(MERGE_TITLE))
-                self._set_body(render_help("\n  Fusion des albums...", with_newline=False))
-                self._set_help("")
+                self._set_header(lambda: tool_header(MERGE_TITLE))
+                self._set_body(lambda: status("busy", MERGE_RUNNING))
+                self._set_help(HELP_WORKING)
                 self._apply_album_merges(selected)
             return
         self._switch_view("tools")
@@ -179,23 +167,19 @@ class MergeAlbumsMixin(_MixinBase):
 
     def _render_merge_apply_progress(self, current: int, total: int, title: str) -> None:
         """Show progress while selected tracks are being moved."""
-        self._set_body(render_help(f"\n  Fusion {current}/{total}  {title}", with_newline=False))
+        self._set_body(lambda: progress(MERGE_PROGRESS, current, total, sub=title))
 
     def _show_album_merge_summary(self, result: object) -> None:
         """Display the result of the selected merges."""
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.text import MERGE_TITLE  # noqa: PLC0415
-
         self._view = "summary"
-        self._set_header(render_sub_header(MERGE_TITLE))
-        body = RichText()
+        self._set_header(lambda: tool_header(MERGE_TITLE))
         if result is None:
-            body.append("\n  Impossible de fusionner les albums.\n", style="red")
+            self._set_body(lambda: status("error", MERGE_FAILED))
         else:
-            body.append(f"\n  {CHECK}  ", style="green")
-            body.append(f"{result.merged} piste(s) rattachée(s) à un album\n")  # type: ignore[attr-defined]
-            if result.failed:  # type: ignore[attr-defined]
-                body.append(f"  {result.failed} proposition(s) non appliquée(s)\n", style="yellow")  # type: ignore[attr-defined]
-        self._set_body(body)
-        self._set_help(HELP_BACK, with_newline=False)
+            merged = result.merged  # type: ignore[attr-defined]
+            failed = result.failed  # type: ignore[attr-defined]
+            lines = [status("warning" if failed else "success", plural(merged, MERGE_DONE))]
+            if failed:
+                lines.append(status("warning", plural(failed, MERGE_NOT_APPLIED)))
+            self._set_body(lambda: stack(*lines))
+        self._set_help(HELP_BACK)

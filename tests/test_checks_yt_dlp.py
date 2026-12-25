@@ -6,7 +6,7 @@ import failures which surfaced only as an opaque "youtube_failed", so the
 version is now checked and reported.
 """
 
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -21,6 +21,13 @@ from music_manager.core.checks import (
 )
 
 _PATCH = "music_manager.core.checks"
+_REAL_PROBE = checks._probe_version  # captured at collection, before conftest's stub
+
+
+@pytest.fixture(autouse=True)
+def _real_probe(monkeypatch):
+    """This file tests the probe itself: undo conftest's instant fresh version."""
+    monkeypatch.setattr(checks, "_probe_version", _REAL_PROBE)
 
 
 # ── Version parsing ────────────────────────────────────────────────────────
@@ -49,9 +56,11 @@ def test_future_version_is_not_negative() -> None:
 
 
 def test_fresh_version_is_not_stale() -> None:
-    with patch(f"{_PATCH}.yt_dlp_version", return_value="2026.08.19"):
+    """Version built from today: a hardcoded date made this test expire after 45 days."""
+    recent = (date.today() - timedelta(days=3)).strftime("%Y.%m.%d")
+    with patch(f"{_PATCH}.yt_dlp_version", return_value=recent):
         version, age, stale = check_yt_dlp_fresh(max_age_days=YT_DLP_MAX_AGE_DAYS)
-    assert version == "2026.08.19"
+    assert version == recent
     assert age >= 0
     assert stale is False
 
@@ -79,9 +88,11 @@ def test_version_reads_stdout() -> None:
     result = MagicMock(returncode=0, stdout="2026.07.04\n")
     with (
         patch(f"{_PATCH}.shutil.which", return_value="/opt/homebrew/bin/yt-dlp"),
-        patch(f"{_PATCH}.subprocess.run", return_value=result),
+        patch(f"{_PATCH}._YT_DLP_CANDIDATE_DIRS", ()),  # never the machine's real binaries
+        patch(f"{_PATCH}.subprocess.run", return_value=result) as mock_run,
     ):
         assert yt_dlp_version() == "2026.07.04"
+    assert mock_run.call_args[0][0][0] == "/opt/homebrew/bin/yt-dlp"
 
 
 def test_version_empty_when_binary_missing() -> None:
@@ -96,6 +107,7 @@ def test_version_empty_on_failure() -> None:
     result = MagicMock(returncode=1, stdout="")
     with (
         patch(f"{_PATCH}.shutil.which", return_value="/usr/bin/yt-dlp"),
+        patch(f"{_PATCH}._YT_DLP_CANDIDATE_DIRS", ()),  # never the machine's real binaries
         patch(f"{_PATCH}.subprocess.run", return_value=result),
     ):
         assert yt_dlp_version() == ""

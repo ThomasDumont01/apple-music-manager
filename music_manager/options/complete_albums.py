@@ -6,8 +6,7 @@ from dataclasses import dataclass, field
 
 from music_manager.core.config import Paths
 from music_manager.core.models import PendingTrack
-from music_manager.options.import_tracks import remove_failed
-from music_manager.pipeline.dedup import is_duplicate
+from music_manager.pipeline.dedup import is_duplicate, remove_failed
 from music_manager.pipeline.executor import run_import_pipeline
 from music_manager.services.albums import Albums
 from music_manager.services.resolver import (
@@ -15,6 +14,7 @@ from music_manager.services.resolver import (
     fetch_album_with_cover,
     get_album_tracklist,
     is_unwanted_collection_album,
+    prefetch_albums,
 )
 from music_manager.services.tracks import Tracks
 
@@ -50,6 +50,13 @@ def find_incomplete_albums(
         if entry.get("status") == "failed":
             continue
         albums.setdefault(album_id, []).append(entry)
+
+    # Fetch every uncached album in one parallel batch (then all cache hits)
+    uncached = [
+        album_id for album_id in albums if "_tracklist" not in (albums_store.get(album_id) or {})
+    ]
+    if uncached:
+        prefetch_albums(uncached, albums_store, on_progress=None)
 
     incomplete = []
     for album_id, entries in albums.items():
@@ -246,147 +253,3 @@ def _override_cover_from_refusals(
             # User prefers existing cover → don't embed Deezer/iTunes cover
             album_data["cover_url"] = ""
             return
-
-
-def _find_mp3_in_album(album_id: int, tracks_store: Tracks) -> list[tuple[str, str]]:
-    """Find MP3 tracks in an album. Returns [(apple_id, file_path), ...]."""
-    result = []
-    for apple_id, entry in tracks_store.all().items():
-        if entry.get("album_id") != album_id:
-            continue
-        fp = entry.get("file_path", "")
-        if fp and fp.lower().endswith(".mp3"):
-            result.append((apple_id, fp))
-    return result
-
-
-def _convert_mp3_to_m4a(
-    mp3_tracks: list[tuple[str, str]],
-    tracks_store: Tracks,
-    on_progress: Callable[[int, int], None] | None = None,
-) -> int:
-    """Convert MP3 tracks to M4A. Returns count of successful conversions.
-
-    For each MP3: ffmpeg convert → import new M4A → delete old MP3.
-    Apple Music then sees all tracks as AAC → same album grouping.
-    """
-    import os  # noqa: PLC0415
-    import subprocess  # noqa: PLC0415
-    import tempfile  # noqa: PLC0415
-
-    from music_manager.services.apple import (  # noqa: PLC0415
-        delete_tracks,
-        get_playlist_membership,
-        import_file,
-        rebuild_playlist,
-        run_applescript,
-    )
-
-    converted = 0
-    for idx, (apple_id, mp3_path) in enumerate(mp3_tracks):
-        if on_progress:
-            on_progress(idx + 1, len(mp3_tracks))
-
-        if not os.path.isfile(mp3_path):
-            continue
-
-        tmp_m4a = ""
-        try:
-            # Convert MP3 → M4A
-            tmp_m4a = tempfile.NamedTemporaryFile(suffix=".m4a", delete=False).name
-            subprocess.run(
-                ["ffmpeg", "-i", mp3_path, "-c:a", "aac", "-b:a", "256k", "-vn", tmp_m4a, "-y"],
-                capture_output=True,
-                timeout=120,
-                check=True,
-            )
-
-            # Copy metadata from store to new M4A
-            from mutagen.mp3 import MP3  # noqa: PLC0415
-            from mutagen.mp4 import MP4, MP4Cover  # noqa: PLC0415
-
-            entry = tracks_store.get_by_apple_id(apple_id) or {}
-            m4a = MP4(tmp_m4a)
-            m4a["\xa9nam"] = [entry.get("title", "")]
-            m4a["\xa9ART"] = [entry.get("artist", "")]
-            m4a["\xa9alb"] = [entry.get("album", "")]
-            if entry.get("genre"):
-                m4a["\xa9gen"] = [entry["genre"]]
-            if entry.get("release_date"):
-                m4a["\xa9day"] = [entry["release_date"][:4]]
-            if entry.get("album_artist"):
-                m4a["aART"] = [entry["album_artist"]]
-            trk = entry.get("track_number")
-            tot = entry.get("total_tracks")
-            if trk:
-                m4a["trkn"] = [(int(trk), int(tot or 0))]
-            disk = entry.get("disk_number")
-            if disk:
-                m4a["disk"] = [(int(disk), int(entry.get("total_discs") or 0))]
-            isrc = entry.get("isrc", "")
-            if isrc:
-                m4a["----:com.apple.iTunes:ISRC"] = [isrc.encode("utf-8")]
-            if entry.get("explicit"):
-                m4a["rtng"] = [1]
-
-            # Copy cover from MP3 if present
-            try:
-                mp3 = MP3(mp3_path)
-                if mp3.tags:
-                    for key in mp3.tags:
-                        if key.startswith("APIC"):
-                            apic = mp3.tags[key]
-                            fmt = (
-                                MP4Cover.FORMAT_PNG if "png" in apic.mime else MP4Cover.FORMAT_JPEG
-                            )
-                            m4a["covr"] = [MP4Cover(apic.data, imageformat=fmt)]
-                            break
-            except Exception:  # noqa: BLE001
-                pass
-
-            m4a.save()
-
-            # Import new → delete old (import first for safety)
-            playlists = get_playlist_membership(apple_id)
-            new_apple_id = import_file(tmp_m4a)
-
-            from music_manager.services.apple import _esc  # noqa: PLC0415
-
-            refresh_script = (
-                'tell application "Music"\n'
-                "    set t to first track of library playlist 1"
-                f' whose persistent ID is "{_esc(new_apple_id)}"\n'
-                "    refresh t\n"
-                "end tell"
-            )
-            run_applescript(refresh_script)
-
-            # Update store
-            tracks_store.remove(apple_id)
-            delete_tracks([apple_id])
-            entry["file_path"] = ""
-            tracks_store.add(new_apple_id, entry)
-            tracks_store.save()
-
-            # Restore playlists
-            for playlist_name, ordered_ids in playlists:
-                new_ids = [new_apple_id if aid == apple_id else aid for aid in ordered_ids]
-                rebuild_playlist(playlist_name, new_ids)
-
-            converted += 1
-        except Exception as exc:  # noqa: BLE001
-            from music_manager.core.logger import log_event  # noqa: PLC0415
-
-            log_event("mp3_to_m4a_failed", apple_id=apple_id, error=str(exc))
-        finally:
-            try:
-                os.unlink(tmp_m4a)
-            except OSError:
-                pass
-
-    if converted:
-        from music_manager.core.logger import log_event  # noqa: PLC0415
-
-        log_event("mp3_to_m4a_batch", converted=converted, total=len(mp3_tracks))
-
-    return converted

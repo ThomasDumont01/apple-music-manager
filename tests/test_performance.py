@@ -9,6 +9,9 @@ from music_manager.core.normalize import first_artist, is_match, normalize
 from music_manager.options.find_duplicates import find_duplicates
 from music_manager.services.tracks import Tracks
 
+# Wall-clock thresholds: run by default (and in CI), deselect with -m "not perf".
+pytestmark = pytest.mark.perf
+
 # ── Fixtures ────────────────────────────────────────────────────────────────
 
 _ARTISTS = [

@@ -133,7 +133,7 @@ def test_detach_forwards_selected_deezer_ids(env: Paths) -> None:
 def test_run_writes_running_then_done_status(env: Paths) -> None:
     """A successful import transitions through running → done with completed list."""
 
-    def fake_import(track: Track, _paths, _tracks, _albums):
+    def fake_import(track: Track, _paths, _tracks, _albums, **_kwargs):
         track.apple_id = "AP_" + track.isrc
         return None
 
@@ -162,7 +162,7 @@ def test_run_writes_running_then_done_status(env: Paths) -> None:
 def test_widget_import_preserves_the_selected_deezer_edition(env: Paths) -> None:
     """A selected Deezer id wins over the ambiguous ISRC endpoint."""
 
-    def fake_import(track: Track, _paths, _tracks, _albums):
+    def fake_import(track: Track, _paths, _tracks, _albums, **_kwargs):
         track.apple_id = "AP_SELECTED"
         return None
 
@@ -185,7 +185,7 @@ def test_widget_import_preserves_the_selected_deezer_edition(env: Paths) -> None
 def test_widget_import_falls_back_when_selected_id_has_another_isrc(env: Paths) -> None:
     """A stale id must never import an unrelated song."""
 
-    def fake_import(track: Track, _paths, _tracks, _albums):
+    def fake_import(track: Track, _paths, _tracks, _albums, **_kwargs):
         track.apple_id = "AP_FALLBACK"
         return None
 
@@ -237,7 +237,7 @@ def test_run_continues_after_single_failure(env: Paths) -> None:
         track.apple_id = "AP_" + track.isrc
         return None
 
-    def fake_resolve(isrc: str, _albums):
+    def fake_resolve(isrc: str, _albums, **_kwargs):
         return _track(isrc)
 
     with (
@@ -346,7 +346,7 @@ def test_write_status_is_atomic(tmp_path: Path) -> None:
 def test_playlist_name_appends_apple_ids_to_playlist(env: Paths) -> None:
     """With --playlist-name, successful apple_ids are batched into add_to_playlist."""
 
-    def fake_import(track: Track, _paths, _tracks, _albums):
+    def fake_import(track: Track, _paths, _tracks, _albums, **_kwargs):
         track.apple_id = "AP_" + track.isrc
         return None
 
@@ -437,15 +437,15 @@ def test_detach_forwards_playlist_name(env: Paths) -> None:
     assert code == import_cmd.EXIT_OK
     args, kwargs = mock_popen.call_args
     cmd = args[0]
-    assert "--playlist-name" in cmd
-    assert "Mes vibes" in cmd
+    # `--opt=value` form: a name starting with "-" can't be read as an option.
+    assert "--playlist-name=Mes vibes" in cmd
     assert kwargs.get("start_new_session") is True
 
 
 def test_playlist_cover_url_triggers_artwork_set(env: Paths) -> None:
     """--playlist-cover-url downloads the image + sets Apple Music artwork."""
 
-    def fake_import(track: Track, _paths, _tracks, _albums):
+    def fake_import(track: Track, _paths, _tracks, _albums, **_kwargs):
         track.apple_id = "AP_" + track.isrc
         return None
 
@@ -520,8 +520,7 @@ def test_detach_forwards_playlist_cover_url(env: Paths) -> None:
         )
     assert code == import_cmd.EXIT_OK
     cmd = mock_popen.call_args[0][0]
-    assert "--playlist-cover-url" in cmd
-    assert "https://e/c.jpg" in cmd
+    assert "--playlist-cover-url=https://e/c.jpg" in cmd
 
 
 def test_already_imported_isrc_added_to_playlist_without_pipeline(env: Paths) -> None:
@@ -574,7 +573,7 @@ def test_already_imported_isrc_added_to_playlist_without_pipeline(env: Paths) ->
 def test_playlist_name_supports_special_chars(env: Paths) -> None:
     """Name with apostrophe, accents, &: passes through unchanged to add_to_playlist."""
 
-    def fake_import(track: Track, _paths, _tracks, _albums):
+    def fake_import(track: Track, _paths, _tracks, _albums, **_kwargs):
         track.apple_id = "AP_" + track.isrc
         return None
 
@@ -605,7 +604,7 @@ def test_stale_flag_cleared_before_loop_starts(env: Paths) -> None:
     """Un flag oublié d'un crash précédent ne doit PAS annuler le run suivant."""
     Path(env.widget_cancel_path).write_text("1")
 
-    def fake_import(track: Track, _paths, _tracks, _albums):
+    def fake_import(track: Track, _paths, _tracks, _albums, **_kwargs):
         track.apple_id = "AP_" + track.isrc
         return None
 
@@ -634,14 +633,14 @@ def test_cancel_flag_mid_run_stops_after_current_track(env: Paths) -> None:
     """Flag posé après la première track → la 2e track ne tourne pas."""
     seen: list[str] = []
 
-    def resolve_and_set_flag(isrc: str, _albums):
+    def resolve_and_set_flag(isrc: str, _albums, **_kwargs):
         seen.append(isrc)
         # On pose le flag pendant la 1ʳᵉ track : la check au début du 2e tour
         # de boucle doit déclencher l'arrêt.
         Path(env.widget_cancel_path).write_text("1")
         return _track(isrc)
 
-    def fake_import(track: Track, _paths, _tracks, _albums):
+    def fake_import(track: Track, _paths, _tracks, _albums, **_kwargs):
         track.apple_id = "AP_" + track.isrc
         return None
 
@@ -671,13 +670,13 @@ def test_partial_playlist_added_on_cancel(env: Paths) -> None:
     """Sur annulation avec --playlist-name : la playlist garde les tracks déjà importées."""
     isrcs_seen: list[str] = []
 
-    def resolve_and_cancel_after_one(isrc: str, _albums):
+    def resolve_and_cancel_after_one(isrc: str, _albums, **_kwargs):
         isrcs_seen.append(isrc)
         if len(isrcs_seen) >= 1:
             Path(env.widget_cancel_path).write_text("1")
         return _track(isrc)
 
-    def fake_import(track: Track, _paths, _tracks, _albums):
+    def fake_import(track: Track, _paths, _tracks, _albums, **_kwargs):
         track.apple_id = "AP_" + track.isrc
         return None
 
@@ -783,7 +782,7 @@ def test_blocked_status_written_when_nothing_is_running(env: Paths) -> None:
 def test_failures_are_persisted_with_detail(env: Paths) -> None:
     """Failures outlive the detached worker so the widget can list and retry."""
 
-    def fake_import(track: Track, _paths, _tracks, _albums):
+    def fake_import(track: Track, _paths, _tracks, _albums, **_kwargs):
         return PendingTrack(reason="youtube_failed", detail="youtube_blocked", track=track)
 
     with (
@@ -847,7 +846,7 @@ def test_success_clears_a_previous_failure(env: Paths) -> None:
         [{"isrc": "FRABC1234567", "reason": "youtube_failed", "detail": "youtube_blocked"}],
     )
 
-    def fake_import(track: Track, _paths, _tracks, _albums):
+    def fake_import(track: Track, _paths, _tracks, _albums, **_kwargs):
         track.apple_id = "AP_" + track.isrc
         return None
 
@@ -878,7 +877,7 @@ def test_fast_path_reimports_when_apple_id_is_dead(env: Paths) -> None:
     store.add("DEAD_ID", {"isrc": "FRABC1234567", "apple_id": "DEAD_ID", "title": "Bad Guy"})
     store.save()
 
-    def fake_import(track: Track, _paths, _tracks, _albums):
+    def fake_import(track: Track, _paths, _tracks, _albums, **_kwargs):
         track.apple_id = "FRESH_ID"
         return None
 
@@ -937,7 +936,7 @@ def test_worker_cleans_covers_and_pending_audio(env: Paths, tmp_path: Path) -> N
     leftover = tmp_dir / "audio.m4a"
     leftover.write_bytes(b"audio")
 
-    def fake_import(track: Track, _paths, _tracks, _albums):
+    def fake_import(track: Track, _paths, _tracks, _albums, **_kwargs):
         return PendingTrack(
             reason="duration_suspect",
             detail="duration_suspect",
@@ -1002,3 +1001,235 @@ def test_timestamps_are_timezone_aware(env: Paths) -> None:
     status = json.loads(Path(env.widget_status_path).read_text())
     for key in ("started_at", "finished_at"):
         assert datetime.fromisoformat(status[key]).tzinfo is not None
+
+
+# ── Robustness: crash status, lock handover, cancel race ──────────────────
+
+
+def test_worker_crash_writes_error_status_and_releases_lock(env: Paths) -> None:
+    """Any exception in the run → {"status": "error", run_id, error}; lock freed."""
+    with (
+        patch("music_manager.cli.import_cmd.resolve_by_isrc", side_effect=KeyError("boom")),
+        patch("music_manager.cli.import_cmd.init_logger"),
+        patch("music_manager.cli.import_cmd.configure_resolver"),
+        pytest.raises(KeyError),
+    ):
+        import_cmd.main(["FRABC1234567", "--run-id", "crash1"])
+    status = json.loads(Path(env.widget_status_path).read_text())
+    assert status["status"] == "error"
+    assert status["run_id"] == "crash1"
+    assert "boom" in status["error"]
+    assert status["kind"] == "import"
+    from music_manager.cli.lock import is_locked  # noqa: PLC0415
+
+    assert not is_locked(env.widget_lock_path)
+
+
+def test_running_status_carries_worker_pid(env: Paths) -> None:
+    import os  # noqa: PLC0415
+
+    seen: list[dict] = []
+
+    def _capture(path: str, payload: dict) -> None:
+        seen.append(dict(payload))
+
+    with (
+        patch("music_manager.cli.import_cmd.resolve_by_isrc", return_value=None),
+        patch("music_manager.cli.import_cmd.init_logger"),
+        patch("music_manager.cli.import_cmd.configure_resolver"),
+        patch("music_manager.cli.import_cmd.write_status", side_effect=_capture),
+    ):
+        import_cmd.main(["FRABC1234567"])
+    running = [payload for payload in seen if payload.get("status") == "running"]
+    assert running and running[0]["worker_pid"] == os.getpid()
+
+
+def test_blocked_refusal_carries_run_id(env: Paths, capsys) -> None:
+    acquire_lock(env.ui_lock_path)
+    try:
+        import_cmd.main(["FRABC1234567", "--run-id", "mine"])
+    finally:
+        release_lock(env.ui_lock_path)
+    assert json.loads(capsys.readouterr().out)["run_id"] == "mine"
+    assert json.loads(Path(env.widget_status_path).read_text())["run_id"] == "mine"
+
+
+def test_detach_refuses_without_started_when_lock_busy(env: Paths, capsys) -> None:
+    """Parent never reports "started" unless it holds the lock for the child."""
+    acquire_lock(env.widget_lock_path)
+    try:
+        with patch("music_manager.cli.import_cmd.subprocess.Popen") as mock_popen:
+            code = import_cmd.main(["FRABC1234567", "--detach"])
+    finally:
+        release_lock(env.widget_lock_path)
+    assert code == import_cmd.EXIT_BUSY
+    mock_popen.assert_not_called()
+    assert json.loads(capsys.readouterr().out)["status"] == "blocked"
+
+
+def test_detach_hands_lock_fd_to_child_and_clears_cancel_first(env: Paths) -> None:
+    Path(env.widget_cancel_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(env.widget_cancel_path).write_text("1")  # stale flag from a past run
+    with patch("music_manager.cli.import_cmd.subprocess.Popen") as mock_popen:
+        code = import_cmd.main(["FRABC1234567", "--detach", "--run-id", "r9"])
+    assert code == import_cmd.EXIT_OK
+    assert not Path(env.widget_cancel_path).exists()  # cleared BEFORE the spawn
+    cmd = mock_popen.call_args[0][0]
+    fd_args = [arg for arg in cmd if arg.startswith("--lock-fd=")]
+    assert len(fd_args) == 1
+    assert mock_popen.call_args.kwargs["pass_fds"] == (int(fd_args[0].split("=")[1]),)
+    status = json.loads(Path(env.widget_status_path).read_text())
+    assert status["status"] == "starting"
+    assert status["run_id"] == "r9"
+
+
+def test_worker_does_not_wipe_cancel_sent_during_cold_start(env: Paths) -> None:
+    """A detached worker (lock inherited) honours a cancel sent before it started."""
+    import os  # noqa: PLC0415
+
+    from music_manager.cli.lock import handover_lock  # noqa: PLC0415
+
+    assert acquire_lock(env.widget_lock_path)
+    fd = handover_lock(env.widget_lock_path)
+    Path(env.widget_cancel_path).write_text("1")  # user pressed cancel early
+    with (
+        patch("music_manager.cli.import_cmd.resolve_by_isrc") as mock_resolve,
+        patch("music_manager.cli.import_cmd.init_logger"),
+        patch("music_manager.cli.import_cmd.configure_resolver"),
+    ):
+        code = import_cmd.main(["FRABC1234567", f"--lock-fd={fd}"])
+    assert code == import_cmd.EXIT_OK
+    mock_resolve.assert_not_called()
+    assert json.loads(Path(env.widget_status_path).read_text())["status"] == "cancelled"
+    try:
+        os.close(fd)  # type: ignore[arg-type]
+    except OSError:
+        pass
+
+
+def test_positional_after_double_dash_and_equals_form(env: Paths) -> None:
+    """`--playlist-name=-x` and `-- ISRCS` parse; values starting with '-' are safe."""
+    with (
+        patch("music_manager.cli.import_cmd.resolve_by_isrc", return_value=None),
+        patch("music_manager.cli.import_cmd.init_logger"),
+        patch("music_manager.cli.import_cmd.configure_resolver"),
+    ):
+        code = import_cmd.main(["--playlist-name=-dash name", "--", "FRABC1234567"])
+    assert code == import_cmd.EXIT_OK
+    status = json.loads(Path(env.widget_status_path).read_text())
+    assert status["playlist_name"] == "-dash name"
+
+
+def test_detached_command_puts_isrcs_after_double_dash(env: Paths) -> None:
+    with patch("music_manager.cli.import_cmd.subprocess.Popen") as mock_popen:
+        import_cmd.main(["FRABC1234567", "--detach", "--playlist-name=-x"])
+    cmd = mock_popen.call_args[0][0]
+    assert "--playlist-name=-x" in cmd
+    assert cmd[cmd.index("--") + 1] == "FRABC1234567"
+
+
+def test_deezer_outage_is_transient_not_not_on_deezer(env: Paths) -> None:
+    """Breaker open / network error ≠ permanent "not_on_deezer" (no cooldown)."""
+    from music_manager.services import resolver  # noqa: PLC0415
+
+    with (
+        patch("music_manager.cli.import_cmd.resolve_by_isrc", return_value=None),
+        patch("music_manager.cli.import_cmd.init_logger"),
+        patch("music_manager.cli.import_cmd.configure_resolver"),
+        patch.object(resolver, "_consecutive_failures", 5),
+    ):
+        import_cmd.main(["FRABC1234567"])
+    status = json.loads(Path(env.widget_status_path).read_text())
+    assert status["failed"][0]["reason"] == "deezer_unavailable"
+    from music_manager.cli.failures import (  # noqa: PLC0415
+        PERMANENT_CODES,
+        recent_permanent_failures,
+    )
+
+    assert "deezer_unavailable" not in PERMANENT_CODES
+    assert recent_permanent_failures(env.widget_failures_path) == {}
+
+
+def test_cleanup_covers_runs_after_playlist_cover(env: Paths) -> None:
+    order: list[str] = []
+
+    def fake_import(track: Track, _paths, _tracks, _albums, **_kwargs):
+        track.apple_id = "AP_" + track.isrc
+        return None
+
+    with (
+        patch("music_manager.cli.import_cmd.resolve_by_isrc", side_effect=lambda i, _a: _track(i)),
+        patch("music_manager.pipeline.importer.import_resolved_track", side_effect=fake_import),
+        patch("music_manager.cli.import_cmd.add_to_playlist", return_value=1),
+        patch(
+            "music_manager.cli.import_cmd._try_set_playlist_cover",
+            side_effect=lambda *_a: order.append("cover"),
+        ),
+        patch(
+            "music_manager.pipeline.importer.cleanup_covers",
+            side_effect=lambda *_a: order.append("cleanup"),
+        ),
+        patch("music_manager.cli.import_cmd.init_logger"),
+        patch("music_manager.cli.import_cmd.configure_resolver"),
+    ):
+        import_cmd.main(
+            ["FRABC1234567", "--playlist-name", "Mix", "--playlist-cover-url", "https://e/c.jpg"]
+        )
+    assert order == ["cover", "cleanup"]
+
+
+def test_detached_argv_survives_dash_playlist_name(env: Paths) -> None:
+    """A playlist named "-Chill" must reach the worker intact and parse there."""
+    with patch("music_manager.cli.import_cmd.subprocess.Popen") as mock_popen:
+        code = import_cmd.main(
+            ["--playlist-name=-Chill", "--playlist-cover-url=-x.jpg", "--detach", "FRABC1234567"]
+        )
+    assert code == import_cmd.EXIT_OK
+    cmd = mock_popen.call_args[0][0]
+    assert "--playlist-name=-Chill" in cmd
+    assert "--playlist-cover-url=-x.jpg" in cmd
+    # Replay the child's argv (minus interpreter + lock fd) through the parser;
+    # the worker body itself is stubbed — only the argv round-trip matters here.
+    child_args = [arg for arg in cmd[4:] if not arg.startswith("--lock-fd=")]
+    with (
+        patch("music_manager.cli.import_cmd._run_import", return_value=import_cmd.EXIT_OK) as run,
+        patch("music_manager.cli.import_cmd.init_logger"),
+    ):
+        assert import_cmd.main(child_args) == import_cmd.EXIT_OK
+    assert run.call_args[0][2] == "-Chill"
+    assert run.call_args[0][3] == "-x.jpg"
+    assert run.call_args[0][1] == ["FRABC1234567"]
+
+
+def test_worker_deezer_unavailable_keeps_running(env: Paths) -> None:
+    """resolve_by_isrc raising DeezerUnavailableError → transient failure, worker finishes."""
+    from music_manager.cli.failures import recent_permanent_failures  # noqa: PLC0415
+    from music_manager.services.resolver import DeezerUnavailableError  # noqa: PLC0415
+
+    with (
+        patch(
+            "music_manager.cli.import_cmd.resolve_by_isrc",
+            side_effect=DeezerUnavailableError("breaker open"),
+        ),
+        patch("music_manager.cli.import_cmd.init_logger"),
+        patch("music_manager.cli.import_cmd.configure_resolver"),
+    ):
+        code = import_cmd.main(["FRABC1234567,FRABC7654321", "--playlist-name=Mix"])
+    assert code == import_cmd.EXIT_OK
+    status = json.loads(Path(env.widget_status_path).read_text())
+    assert status["status"] == "done"
+    assert [item["reason"] for item in status["failed"]] == ["deezer_unavailable"] * 2
+    assert recent_permanent_failures(env.widget_failures_path) == {}
+
+
+def test_report_blocked_replaces_own_starting_status(env: Paths) -> None:
+    """Our own "starting" (spawn refused) is replaced; another run's is left alone."""
+    from music_manager.cli import _worker  # noqa: PLC0415
+
+    status_path = Path(env.widget_status_path)
+    status_path.write_text(json.dumps({"status": "starting", "run_id": "mine"}))
+    _worker.report_blocked(env, "widget_busy", "mine", {})
+    assert json.loads(status_path.read_text())["status"] == "blocked"
+    status_path.write_text(json.dumps({"status": "running", "run_id": "other"}))
+    _worker.report_blocked(env, "widget_busy", "mine", {})
+    assert json.loads(status_path.read_text())["run_id"] == "other"

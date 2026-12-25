@@ -181,7 +181,9 @@ def test_search_marks_track_not_in_library(
     data_root = tmp_path / "music"
     data_root.mkdir()
     (data_root / ".data").mkdir()
-    (data_root / ".data" / "tracks.json").write_text('{"AP1": {"isrc": "OTHERXXX0000"}}')
+    (data_root / ".data" / "tracks.json").write_text(
+        '{"00000000000000A1": {"isrc": "OTHERXXX0000"}}'
+    )
     monkeypatch.setattr(
         "music_manager.cli.search.load_config",
         lambda: {"data_root": str(data_root)},
@@ -238,7 +240,9 @@ def test_search_ignores_case_when_matching_isrc(
     data_root = tmp_path / "music"
     data_root.mkdir()
     (data_root / ".data").mkdir()
-    (data_root / ".data" / "tracks.json").write_text('{"AP1": {"isrc": "frabc1234567"}}')
+    (data_root / ".data" / "tracks.json").write_text(
+        '{"00000000000000A1": {"isrc": "frabc1234567"}}'
+    )
     monkeypatch.setattr(
         "music_manager.cli.search.load_config",
         lambda: {"data_root": str(data_root)},
@@ -250,7 +254,7 @@ def test_search_ignores_case_when_matching_isrc(
         ),
         patch(
             "music_manager.cli.search.apple_ids_exist",
-            return_value={"AP1"},
+            return_value={"00000000000000A1"},
         ),
     ):
         search.main(["q"])
@@ -267,7 +271,7 @@ def test_search_drops_orphaned_apple_id(
     data_root.mkdir()
     (data_root / ".data").mkdir()
     (data_root / ".data" / "tracks.json").write_text(
-        '{"AP_DELETED": {"isrc": "FRABC1234567", "apple_id": "AP_DELETED"}}'
+        '{"000000000DE1E7ED": {"isrc": "FRABC1234567", "apple_id": "000000000DE1E7ED"}}'
     )
     monkeypatch.setattr(
         "music_manager.cli.search.load_config",
@@ -285,7 +289,7 @@ def test_search_drops_orphaned_apple_id(
         ) as mock_check,
     ):
         search.main(["q"])
-    mock_check.assert_called_once_with(["AP_DELETED"])
+    mock_check.assert_called_once_with(["000000000DE1E7ED"])
     payload = json.loads(capsys.readouterr().out)
     assert payload[0]["in_library"] is False
     assert payload[0]["apple_id"] == ""
@@ -299,7 +303,9 @@ def test_search_skips_apple_check_when_no_candidates(
     data_root.mkdir()
     (data_root / ".data").mkdir()
     # tracks.json exists but ISRC doesn't match the search result.
-    (data_root / ".data" / "tracks.json").write_text('{"AP1": {"isrc": "OTHER0000001"}}')
+    (data_root / ".data" / "tracks.json").write_text(
+        '{"00000000000000A1": {"isrc": "OTHER0000001"}}'
+    )
     monkeypatch.setattr(
         "music_manager.cli.search.load_config",
         lambda: {"data_root": str(data_root)},
@@ -313,3 +319,13 @@ def test_search_skips_apple_check_when_no_candidates(
     ):
         search.main(["q"])
     mock_check.assert_not_called()
+
+
+def test_search_query_starting_with_dash_after_double_dash(capsys: pytest.CaptureFixture) -> None:
+    """`search --limit 8 -- -x`: a query starting with "-" is a query, not an option."""
+    with (
+        patch("music_manager.cli.search.configure"),
+        patch("music_manager.cli.search.search_deezer_free", return_value=[]) as mock_search,
+    ):
+        assert search.main(["--limit", "8", "--", "-x"]) == 0
+    mock_search.assert_called_once_with("-x", 8)

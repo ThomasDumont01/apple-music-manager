@@ -1,9 +1,10 @@
 """File-based locks for CLI ↔ UI coordination.
 
-Each lock file holds the PID of the holder **and** that process's start time.
-A lock is active only if the PID is alive *and* still the same process that
-took it — macOS recycles PIDs, and a lock left behind by a killed UI would
-otherwise start blocking every import the day its PID got reused.
+Exclusivity is kernel-backed (``fcntl.flock`` on a descriptor held for the
+process lifetime): concurrent acquirers cannot both win and a crashed
+holder's lock is released by the kernel. Each lock file still records the
+holder's PID and start time, for display and to honour locks written by
+older versions (PID alive *and* same start time — macOS recycles PIDs).
 
 Used by:
 - ``ui/app.py`` to advertise that the Textual UI is running (so the widget
@@ -11,13 +12,21 @@ Used by:
 - ``cli/import_cmd.py`` to prevent two widget imports from running at once.
 """
 
+import fcntl
 import json
 import os
 import subprocess
+import threading
+import time
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
 _PS_TIMEOUT = 5
+_ACQUIRE_ATTEMPTS = 5
+
+# path → descriptor holding the flock (kept open for the process lifetime).
+_HELD: dict[str, int] = {}
+_HELD_GUARD = threading.RLock()
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
@@ -26,55 +35,110 @@ _PS_TIMEOUT = 5
 def acquire_lock(path: str) -> bool:
     """Try to acquire the lock at ``path``.
 
-    Returns True if the caller now owns it, False if another live process
-    already holds it. A stale lock (dead PID, or PID reused by an unrelated
-    process) is overwritten.
+    Exclusivity comes from ``flock(LOCK_EX|LOCK_NB)`` on a descriptor kept
+    open for the life of the process: the kernel arbitrates concurrent
+    attempts (no check-then-act race) and releases the lock when the holder
+    dies (no PID-reuse window). The JSON payload (PID + start time) stays for
+    display and for compatibility with locks written by older versions.
+
+    Returns True if the caller now owns it, False if another holder exists
+    (including this very process).
     """
-    if is_locked(path):
+    with _HELD_GUARD:
+        if path in _HELD or _legacy_holder_alive(path):
+            return False
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        for _attempt in range(_ACQUIRE_ATTEMPTS):
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                return False
+            # The file may have been unlinked/replaced between open and flock
+            # (release or stale sweep): a lock on a dead inode protects nothing.
+            if not _same_inode(fd, path):
+                os.close(fd)
+                continue
+            _write_payload(fd)
+            _HELD[path] = fd
+            return True
         return False
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    pid = os.getpid()
-    payload = {"pid": pid, "started_at": _process_start_time(pid)}
-    tmp = f"{path}.{pid}.tmp"
-    with open(tmp, "w", encoding="utf-8") as file:
-        json.dump(payload, file)
-    os.replace(tmp, path)
-    return True
+
+
+def handover_lock(path: str) -> int | None:
+    """Detach the held lock's descriptor so a child process can inherit it.
+
+    The flock belongs to the open file description, shared with any child
+    that inherits the descriptor: the lock never goes free between parent
+    and worker. The caller passes the fd to the child (``pass_fds``) then
+    closes its own copy. Returns None if this process does not hold ``path``.
+    """
+    with _HELD_GUARD:
+        fd = _HELD.pop(path, None)
+        if fd is None:
+            return None
+        os.set_inheritable(fd, True)
+        return fd
+
+
+def adopt_lock(path: str, fd: int) -> bool:
+    """Take ownership of a lock descriptor inherited from the parent.
+
+    Verifies the descriptor is the file currently at ``path`` and that it
+    holds (or can take) the flock, then records our PID. False otherwise —
+    the caller must then refuse to run.
+    """
+    with _HELD_GUARD:
+        if path in _HELD:
+            return False
+        try:
+            if not _same_inode(fd, path):
+                return False
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _write_payload(fd)
+        except OSError:
+            return False
+        _HELD[path] = fd
+        return True
 
 
 def release_lock(path: str) -> None:
-    """Release the lock at ``path`` if it belongs to the current process.
-
-    No-op if the file is missing or owned by another PID — never raises.
-    """
-    pid = _read_pid(path)
-    if pid is None or pid != os.getpid():
-        return
-    try:
-        os.remove(path)
-    except OSError:
-        pass
+    """Release the lock at ``path`` if this process holds it. Never raises."""
+    with _HELD_GUARD:
+        fd = _HELD.pop(path, None)
+        if fd is None:
+            return
+        try:
+            # Unlink while still holding the flock: a waiter that opened the
+            # old inode notices the inode change and retries on a fresh file.
+            os.remove(path)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def is_locked(path: str) -> bool:
-    """Return True if ``path`` is held by the live process that took it."""
-    record = _read_record(path)
-    if record is None:
+    """Return True if a live process holds ``path`` (this one included)."""
+    with _HELD_GUARD:
+        if path in _HELD:
+            return True
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
         return False
-    pid = record.get("pid")
-    if not isinstance(pid, int) or not _pid_alive(pid):
-        return False
-
-    # No recorded start time: a lock written by an older version. Fall back to
-    # PID liveness alone rather than treating it as free.
-    recorded_start = record.get("started_at")
-    if not recorded_start:
-        return True
-
-    current_start = _process_start_time(pid)
-    if not current_start:
-        return True  # couldn't verify — assume the holder is genuine
-    return current_start == recorded_start
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+    return _legacy_holder_alive(path)
 
 
 def lock_owner_pid(path: str) -> int | None:
@@ -83,21 +147,77 @@ def lock_owner_pid(path: str) -> int | None:
 
 
 def clear_stale_lock(path: str) -> bool:
-    """Delete ``path`` if it is not held by a live process. Returns True if removed.
+    """Delete ``path`` if no live process holds it. Returns True if removed.
 
-    Called at startup so a lock orphaned by a crash never accumulates: leaving
-    it on disk is what turns a past crash into a future PID-reuse deadlock.
+    The file is unlinked while we hold its flock, so a concurrent acquirer
+    can never end up "owning" the deleted inode.
     """
     if not os.path.isfile(path) or is_locked(path):
         return False
     try:
-        os.remove(path)
+        fd = os.open(path, os.O_RDONLY)
     except OSError:
         return False
-    return True
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        if not _same_inode(fd, path):
+            return False
+        try:
+            os.remove(path)
+        except OSError:
+            return False
+        return True
+    finally:
+        os.close(fd)
 
 
 # ── Private Functions ────────────────────────────────────────────────────────
+
+
+def _write_payload(fd: int) -> None:
+    """Record holder PID + when it took the lock (``flock`` marks a kernel lock).
+
+    No ``ps`` call here: flock-era records are never compared against the
+    process start time (the kernel lock is authoritative), so the timestamp
+    is for display only.
+    """
+    payload = json.dumps(
+        {"pid": os.getpid(), "started_at": time.strftime("%a %b %d %H:%M:%S %Y"), "flock": True}
+    )
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, payload.encode("utf-8"), 0)
+
+
+def _same_inode(fd: int, path: str) -> bool:
+    """True if ``fd`` still refers to the file currently at ``path``."""
+    try:
+        return os.fstat(fd).st_ino == os.stat(path).st_ino
+    except OSError:
+        return False
+
+
+def _legacy_holder_alive(path: str) -> bool:
+    """Lock written by a pre-flock version: honour it while its PID lives.
+
+    A PID recorded with a start time must still match it (recycled PIDs).
+    Our own PID never counts here: if we held it, ``_HELD`` would say so.
+    """
+    record = _read_record(path)
+    if record is None or record.get("flock"):
+        return False  # flock-era record: the kernel lock is the only truth
+    pid = record.get("pid")
+    if not isinstance(pid, int) or not _pid_alive(pid):
+        return False
+    recorded_start = record.get("started_at")
+    if not recorded_start:
+        return True
+    current_start = _process_start_time(pid)
+    if not current_start:
+        return True
+    return current_start == recorded_start
 
 
 def _read_record(path: str) -> dict | None:
@@ -163,8 +283,8 @@ def _process_start_time(pid: int) -> str:
             timeout=_PS_TIMEOUT,
             check=False,
         )
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        return ""
+    except (subprocess.SubprocessError, OSError, ValueError, TypeError):
+        return ""  # best-effort: display/compat only, never blocks locking
     if result.returncode != 0:
         return ""
     return result.stdout.strip()

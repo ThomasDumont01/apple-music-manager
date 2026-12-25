@@ -2,9 +2,25 @@
 
 from typing import TYPE_CHECKING
 
-from music_manager.ui.render import render_sub_header
-from music_manager.ui.styles import CHECK
-from music_manager.ui.text import HELP_BACK
+from music_manager.ui.render import CONFIRM_CANCEL, confirm, header, status
+from music_manager.ui.text import (
+    APP_NAME,
+    HELP_BACK,
+    HELP_CONFIRM,
+    MAINT_CANCEL,
+    MAINT_CONFIRM,
+    MAINT_CONFIRM_DELETE,
+    MAINT_CONFIRM_DELETE_DETAIL,
+    MAINT_MOVE_CANCELLED,
+    MAINT_MOVE_CONFLICT,
+    MAINT_MOVE_CONFLICT_DETAIL,
+    MAINT_MOVE_ERROR,
+    MAINT_MOVE_FAILED,
+    MAINT_MOVE_OVERWRITE,
+    MAINT_RESET_DONE,
+    MAINTENANCE_TITLE,
+    plural,
+)
 
 if TYPE_CHECKING:
     from music_manager.ui.screens._protocol import MenuScreenProto
@@ -25,7 +41,7 @@ class MaintenanceMixin(_MixinBase):
             from music_manager.options.maintenance import reset_failed  # noqa: PLC0415
 
             count = reset_failed(self._tracks_store) if self._tracks_store else 0
-            self._show_maintenance_result(f"{count} import(s) en échec réinitialisé(s)")
+            self._show_maintenance_result(plural(count, MAINT_RESET_DONE))
             log_event("maintenance_done", op=key, count=count)
 
         elif key == "move_data":
@@ -34,46 +50,34 @@ class MaintenanceMixin(_MixinBase):
         elif key == "delete_all":
             self._maintenance_pending = ("delete_all", 0)
             self._show_maintenance_confirm(
-                "Supprimer toutes les données Music Manager ?",
+                MAINT_CONFIRM_DELETE,
+                details=(MAINT_CONFIRM_DELETE_DETAIL,),
+                confirm_label=MAINT_CONFIRM,
             )
 
-    def _show_maintenance_confirm(self, message: str) -> None:
-        """Show confirmation dialog for destructive operations."""
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.styles import BLUE  # noqa: PLC0415
-
+    def _show_maintenance_confirm(
+        self, message: str, details: tuple[str, ...], confirm_label: str
+    ) -> None:
+        """Show confirmation for a destructive operation (cursor on "Annuler")."""
         self._view = "maintenance_confirm"
-        self._modify_cursor = 0  # reuse cursor: 0=confirm, 1=cancel
-
-        body = RichText()
-        body.append(f"\n  {message}\n\n", style="bold red")
-        body.append("  ❯ Confirmer\n", style=f"bold {BLUE}")
-        body.append("    Annuler\n")
-        self._set_body(body)
-        self._set_help("↑↓  naviguer    ⏎  sélectionner    esc  annuler")
+        self._modify_cursor = CONFIRM_CANCEL
+        self._maintenance_message = message
+        self._maintenance_details = details
+        self._maintenance_confirm_label = confirm_label
+        self._refresh_maintenance_confirm()
+        self._set_help(HELP_CONFIRM)
 
     def _refresh_maintenance_confirm(self) -> None:
-        """Re-render confirmation with cursor."""
-        from rich.text import Text as RichText  # noqa: PLC0415
-
-        from music_manager.ui.styles import BLUE, MARKER, MARKER_EMPTY  # noqa: PLC0415
-
-        msg = "Supprimer toutes les données Music Manager ?"
-
-        body = RichText()
-        body.append(f"\n  {msg}\n\n", style="bold red")
-        options = ["Confirmer", "Annuler"]
-        for i, opt in enumerate(options):
-            is_active = i == self._modify_cursor
-            marker = MARKER if is_active else MARKER_EMPTY
-            if is_active:
-                body.append(f"  {marker}", style=f"bold {BLUE}")
-                body.append(opt, style=f"bold {BLUE}")
-            else:
-                body.append(f"  {marker}{opt}")
-            body.append("\n")
-        self._set_body(body)
+        """Re-render the confirmation with the message actually passed."""
+        self._set_body(
+            lambda: confirm(
+                self._maintenance_message,
+                self._modify_cursor,
+                confirm_label=self._maintenance_confirm_label,
+                cancel_label=MAINT_CANCEL,
+                details=self._maintenance_details,
+            )
+        )
 
     def _confirm_maintenance(self) -> None:
         """Execute confirmed destructive action."""
@@ -88,54 +92,85 @@ class MaintenanceMixin(_MixinBase):
                 delete_all(self._paths.root)
             log_event("maintenance_done", op=action)
             self.app.exit()
+        elif action == "move_data_overwrite" and self._maintenance_move_target:
+            self._move_data_to(self._maintenance_move_target, overwrite_confirmed=True)
 
     def _show_move_data_input(self) -> None:
         """Open Finder folder picker and move data."""
-        import os  # noqa: PLC0415
-
-        from music_manager.core.logger import log_event  # noqa: PLC0415
         from music_manager.core.setup import choose_data_root  # noqa: PLC0415
 
         with self.app.suspend():
             new_root = choose_data_root()
 
         if not new_root or not self._paths:
-            self._show_maintenance_result("Déplacement annulé")
+            self._show_maintenance_result(MAINT_MOVE_CANCELLED)
             return
+        self._move_data_to(new_root, overwrite_confirmed=False)
 
-        from music_manager.options.maintenance import move_data  # noqa: PLC0415
+    def _move_data_to(self, new_root: str, overwrite_confirmed: bool) -> None:
+        """Flush the stores, move the data, then restart on the new folder.
 
+        Destination already holding data → confirmation (cursor on
+        "Annuler"), retried with ``overwrite_confirmed`` once accepted.
+        """
+        import os  # noqa: PLC0415
+        import shutil  # noqa: PLC0415
+
+        from music_manager.core.config import Paths  # noqa: PLC0415
+        from music_manager.core.logger import init_logger, log_event  # noqa: PLC0415
+        from music_manager.options.maintenance import (  # noqa: PLC0415
+            MoveDataConflict,
+            move_data,
+        )
+
+        if not self._paths:
+            return
+        self._save_all()  # the copy must hold every pending change
         old_root = self._paths.root
-        ok = move_data(old_root, new_root)
-        if ok:
-            log_event("maintenance_done", op="move_data", new_root=new_root)
-            # Remove leftover .data/ recreated by log_event
-            import shutil  # noqa: PLC0415
-
-            leftover = os.path.join(old_root, ".data")
-            if os.path.isdir(leftover):
-                shutil.rmtree(leftover, ignore_errors=True)
-            self._restart_app()
-        else:
-            self._show_maintenance_result("Déplacement impossible (même dossier ?)")
+        try:
+            ok = move_data(old_root, new_root, overwrite_confirmed=overwrite_confirmed)
+        except MoveDataConflict as exc:
+            log_event("maintenance_move_conflict", error=str(exc))
+            self._maintenance_pending = ("move_data_overwrite", 0)
+            self._maintenance_move_target = new_root
+            self._show_maintenance_confirm(
+                MAINT_MOVE_CONFLICT,
+                details=(new_root, MAINT_MOVE_CONFLICT_DETAIL),
+                confirm_label=MAINT_MOVE_OVERWRITE,
+            )
+            return
+        except OSError as exc:
+            log_event("maintenance_error", op="move_data", error=str(exc))
+            self._show_maintenance_result(MAINT_MOVE_ERROR, kind="error")
+            return
+        if not ok:
+            self._show_maintenance_result(MAINT_MOVE_FAILED, kind="error")
+            return
+        # The data lives in new_root now: nothing may write to old_root again
+        # (the exit flush would recreate old_root/.data otherwise).
+        new_paths = Paths(new_root)
+        init_logger(new_paths.logs_path)
+        self._paths = new_paths
+        self.app.stores_detached = True  # type: ignore[attr-defined]
+        log_event("maintenance_done", op="move_data", new_root=new_root)
+        leftover = os.path.join(old_root, ".data")
+        if os.path.isdir(leftover):
+            shutil.rmtree(leftover, ignore_errors=True)
+        self._restart_app()
 
     def _restart_app(self) -> None:
-        """Exit and re-exec the app process."""
-        import os  # noqa: PLC0415
-        import sys  # noqa: PLC0415
+        """Ask for a restart: the app exits cleanly, __main__ re-launches it.
 
+        Re-exec must happen after app.run() returns, so the UI lock is
+        released and the terminal restored first.
+        """
+        self.app.restart_requested = True  # type: ignore[attr-defined]
         self.app.exit()
-        os.execvp(sys.executable, [sys.executable, "-m", "music_manager"])
 
-    def _show_maintenance_result(self, message: str) -> None:
-        """Show maintenance result summary."""
-        from rich.text import Text as RichText  # noqa: PLC0415
-
+    def _show_maintenance_result(self, message: str, kind: str = "success") -> None:
+        """Show maintenance result."""
         self._view = "summary"
         self._return_to = "maintenance"
-        self._set_header(render_sub_header("Maintenance"))
-        body = RichText()
-        body.append(f"\n  {CHECK}  ", style="green")
-        body.append(f"{message}\n")
-        self._set_body(body)
-        self._set_help(HELP_BACK, with_newline=False)
+        self._set_header(lambda: header(MAINTENANCE_TITLE, crumb=(APP_NAME,)))
+        self._set_body(lambda: status(kind, message))
+        self._set_help(HELP_BACK)

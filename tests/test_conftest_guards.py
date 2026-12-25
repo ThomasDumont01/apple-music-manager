@@ -40,3 +40,18 @@ def test_osascript_is_blocked() -> None:
         apple.run_applescript('tell application "Music" to name')
     with pytest.raises(RuntimeError):
         apple.run_applescript_result('tell application "Music" to name')
+
+
+def test_real_network_is_blocked_loudly(request) -> None:
+    """A forgotten mock must never reach Deezer/iTunes, nor pass as "offline"."""
+    import pytest  # noqa: PLC0415
+    import requests  # noqa: PLC0415
+
+    from music_manager.services.resolver import http_get  # noqa: PLC0415
+
+    with pytest.raises(AssertionError) as error:
+        http_get("https://api.deezer.com/track/3135556")
+    assert error.typename == "RealNetworkBlockedError"
+    assert not isinstance(error.value, requests.RequestException)
+    assert request.node.network_attempts == ["GET https://api.deezer.com/track/3135556"]
+    request.node.network_attempts.clear()  # recorded attempts fail the test at teardown

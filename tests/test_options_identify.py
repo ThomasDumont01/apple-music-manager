@@ -1,9 +1,11 @@
 """Tests for options/identify.py — confirm_track + confirm_album."""
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
-from music_manager.options.identify import _find_in_tracklist, confirm_track
+from music_manager.options.identify import _find_in_tracklist, confirm_track, identify_library
+from music_manager.services.albums import Albums
 from music_manager.services.tracks import Tracks
 
 _PATCH = "music_manager.options.identify"
@@ -109,3 +111,47 @@ def test_find_no_match() -> None:
     """No match at all returns None."""
     tracklist = [{"id": 1, "title": "Alpha"}]
     assert _find_in_tracklist("Zeta", tracklist) is None
+
+
+# ── Ignored tracks (regression) ────────────────────────────────────────
+
+
+def test_identify_skips_ignored_track_with_capitals(tmp_path: Path) -> None:
+    """Regression: key built without .lower() → capitalised ignored tracks came back."""
+    prefs = tmp_path / "preferences.json"
+    prefs.write_text(json.dumps({"ignored_tracks": ["my song::the artist"]}))
+    tracks = Tracks(str(tmp_path / "tracks.json"))
+    tracks.add("A1", {"title": "My Song", "artist": "The Artist"})
+    tracks.add("A2", {"title": "Other", "artist": "Someone"})
+    albums = Albums(str(tmp_path / "albums.json"))
+
+    with patch(f"{_PATCH}._scan_isrc_phase"):
+        result = identify_library(tracks, albums, preferences_path=str(prefs))
+
+    grouped_ids = {
+        apple_id for group in result.albums_to_review for apple_id in group.get("apple_ids", [])
+    }
+    assert "A1" not in grouped_ids
+    assert "A2" in grouped_ids
+
+
+def test_confirm_track_failed_resolution_keeps_known_isrc(tmp_path) -> None:
+    """Regression: resolve_by_id failing must not overwrite a known ISRC with ""."""
+    from unittest.mock import patch as _patch  # noqa: PLC0415
+
+    from music_manager.options.identify import confirm_track  # noqa: PLC0415
+    from music_manager.services.albums import Albums  # noqa: PLC0415
+    from music_manager.services.tracks import Tracks  # noqa: PLC0415
+
+    store = Tracks(str(tmp_path / "t.json"))
+    store.add("A1", {"title": "Song", "isrc": "USAB12345678", "cover_url": "https://c"})
+    albums = Albums(str(tmp_path / "a.json"))
+    with _patch("music_manager.services.resolver.resolve_by_id", return_value=None):
+        confirm_track("A1", {"id": 42, "album_id": 7}, store, albums)
+
+    entry = store.get_by_apple_id("A1")
+    assert entry is not None
+    assert entry["isrc"] == "USAB12345678"
+    assert entry["cover_url"] == "https://c"
+    assert entry["deezer_id"] == 42
+    assert store.get_by_isrc("USAB12345678") is entry

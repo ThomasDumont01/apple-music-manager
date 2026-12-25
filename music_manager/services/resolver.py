@@ -8,16 +8,25 @@ Central logic shared by §3 (Identifier) and §6 (Import). Handles:
 All Deezer and iTunes API calls are encapsulated here.
 """
 
+import os
 import threading
 import time
 import urllib.parse
-from collections import deque
+from collections import OrderedDict, deque
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 import requests
 
 from music_manager.core.models import Track
-from music_manager.core.normalize import first_artist, is_match, normalize, prepare_title
+from music_manager.core.normalize import (
+    clean_isrc,
+    first_artist,
+    is_match,
+    normalize,
+    prepare_title,
+)
 from music_manager.services.albums import Albums
 
 # ── Constants ────────────────────────────────────────────────────────────────
@@ -27,6 +36,21 @@ _ITUNES_BASE = "https://itunes.apple.com"
 _HEADERS = {"Accept-Language": "en-US,en;q=0.9"}
 _REQUEST_DELAY = 0.1  # per-call pacing for the iTunes cover search
 _REQUEST_TIMEOUT = 10
+
+# Album tracklists: one page size everywhere, `next` pages followed (bounded)
+_TRACKLIST_LIMIT = 100
+_TRACKLIST_MAX_PAGES = 20
+_LEGACY_TRACKLIST_PAGE = 50  # page size of older caches (truncated big albums)
+_PREFETCH_WORKERS = 4  # parallel album fetches (Deezer limiter still applies)
+
+# Cover downloads: https only, known CDNs, bounded size, real image bytes
+_COVER_HOSTS = ("dzcdn.net", "mzstatic.com", "deezer.com")
+_COVER_MAX_BYTES = 10 * 1024 * 1024
+_COVER_CHUNK = 64 * 1024
+_COVER_MAX_REDIRECTS = 3
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_JPEG_MAGIC = b"\xff\xd8\xff"
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 # Deezer allows roughly 50 requests per 5 s window, per IP. A per-call
 # sleep only paced a single thread: the recommendation feed fans out over
 # nested thread pools and multiplied that rate by its worker count. The
@@ -103,6 +127,8 @@ _SOUNDTRACK_ALBUM_HINTS = (
     "film score",
     "original score",
 )
+
+
 class _RateLimiter:
     """Sliding-window rate limiter shared by every thread hitting one API.
 
@@ -132,6 +158,8 @@ class _RateLimiter:
 
 
 _DEEZER_LIMITER = _RateLimiter(_DEEZER_MAX_CALLS, _DEEZER_PERIOD)
+# iTunes pacing is global: prefetch threads share one call per _REQUEST_DELAY
+_ITUNES_LIMITER = _RateLimiter(1, _REQUEST_DELAY)
 
 # Circuit breaker: skip requests after N consecutive failures
 _CIRCUIT_BREAKER_THRESHOLD = 5
@@ -154,6 +182,14 @@ def configure(language: str) -> None:
 
 
 # ── Result type ──────────────────────────────────────────────────────────────
+
+
+class DeezerUnavailableError(RuntimeError):
+    """Deezer could not answer (network error, outage, circuit breaker open).
+
+    Distinct from "not found": callers must treat it as transient (retry
+    later), never as a permanent absence of the track.
+    """
 
 
 class ResolveResult:
@@ -188,7 +224,8 @@ def resolve(
     1. ISRC → Deezer lookup → filter by album if provided
     2. If ISRC not on Deezer or no ISRC: fallback title+artist search
     """
-    # 1. ISRC lookup + album filter
+    # 1. ISRC lookup + album filter (malformed ISRC never reaches a URL)
+    isrc = clean_isrc(isrc)
     if isrc:
         result = _resolve_by_isrc(isrc, title, artist, album, albums_store)
         if result:
@@ -685,6 +722,7 @@ def _itunes_cover(album_title: str, artist: str, year: str = "", total_tracks: i
     Uses year and track count to disambiguate albums with the same name.
     """
     try:
+        _ITUNES_LIMITER.acquire()
         response = _SESSION.get(
             f"{_ITUNES_BASE}/search",
             params={
@@ -696,7 +734,6 @@ def _itunes_cover(album_title: str, artist: str, year: str = "", total_tracks: i
             },
             timeout=_REQUEST_TIMEOUT,
         )
-        time.sleep(_REQUEST_DELAY)
         if response.status_code != 200:
             return ""
         results = response.json().get("results", [])
@@ -741,26 +778,57 @@ def _itunes_cover(album_title: str, artist: str, year: str = "", total_tracks: i
 
 
 def get_album_tracklist(album_id: int, albums_store: Albums | None) -> list[dict]:
-    """Get album tracklist, cached in albums_store."""
-    if albums_store:
-        album_data = albums_store.get(album_id)
-        if album_data and "_tracklist" in album_data:
-            return album_data["_tracklist"]
+    """Get the full album tracklist (all pages), cached in albums_store.
 
-    tracklist = deezer_get(f"/album/{album_id}/tracks?limit=50")
-    if not tracklist:
-        return []
+    A cached list shorter than the album's known ``total_tracks`` (cached by
+    older versions with a 50-track page) is refetched once.
+    """
+    album_data = albums_store.get(album_id) if albums_store else None
+    if album_data and "_tracklist" in album_data and not _is_truncated(album_data):
+        return album_data["_tracklist"]
 
-    tracks_data = tracklist.get("data", [])
+    fetched = _fetch_tracklist_pages(album_id)
+    if fetched is None:
+        return album_data.get("_tracklist", []) if album_data else []
 
-    # Cache in albums_store
-    if albums_store:
-        album_data = albums_store.get(album_id)
-        if album_data:
-            album_data["_tracklist"] = tracks_data
-            albums_store.put(album_id, album_data)
-
+    tracks_data, complete = fetched
+    if albums_store and album_data:
+        _store_tracklist(album_data, tracks_data, complete)
+        albums_store.put(album_id, album_data)
     return tracks_data
+
+
+def prefetch_albums(
+    album_ids: list[int],
+    albums_store: Albums,
+    on_progress: Callable[[int, int], None] | None,
+) -> None:
+    """Fetch album data + full tracklists for many albums in parallel.
+
+    Network work runs in a thread pool; tracklists are merged into
+    albums_store from the calling thread (one put per album).
+    """
+    if not album_ids:
+        return
+
+    def _fetch_one(album_id: int) -> tuple[int, dict, tuple[list[dict], bool] | None]:
+        data = fetch_album_with_cover(album_id, albums_store)
+        if not data or ("_tracklist" in data and not _is_truncated(data)):
+            return album_id, data, None
+        return album_id, data, _fetch_tracklist_pages(album_id)
+
+    total = len(album_ids)
+    done = 0
+    with ThreadPoolExecutor(max_workers=_PREFETCH_WORKERS) as pool:
+        futures = [pool.submit(_fetch_one, album_id) for album_id in album_ids]
+        for future in as_completed(futures):
+            album_id, data, fetched = future.result()
+            if data and fetched is not None:
+                _store_tracklist(data, fetched[0], fetched[1])
+                albums_store.put(album_id, data)
+            done += 1
+            if on_progress:
+                on_progress(done, total)
 
 
 def _enrich_track_data(search_item: dict) -> dict:
@@ -776,10 +844,12 @@ def _enrich_track_data(search_item: dict) -> dict:
 
 def build_track(deezer_data: dict, album_data: dict) -> Track:
     """Build a Track from Deezer track response + album data."""
+    artist_data = deezer_data.get("artist") or {}
+    raw_artist_id = artist_data.get("id", 0)
     return Track(
         isrc=(deezer_data.get("isrc") or "").upper(),
         title=deezer_data.get("title", ""),
-        artist=deezer_data.get("artist", {}).get("name", ""),
+        artist=artist_data.get("name", ""),
         album=album_data.get("title", "") or deezer_data.get("album", {}).get("title", ""),
         album_id=deezer_data.get("album", {}).get("id", 0) or album_data.get("id", 0),
         genre=album_data.get("genre", ""),
@@ -794,6 +864,7 @@ def build_track(deezer_data: dict, album_data: dict) -> Track:
         cover_url=album_data.get("cover_url", ""),
         preview_url=deezer_data.get("preview", ""),
         deezer_id=deezer_data.get("id", 0),
+        artist_id=raw_artist_id if isinstance(raw_artist_id, int) else 0,
     )
 
 
@@ -826,6 +897,7 @@ def search_itunes_covers(album_title: str, artist: str) -> list[dict]:
     primary = first_artist(artist)
 
     try:
+        _ITUNES_LIMITER.acquire()
         response = http_get(
             f"{_ITUNES_BASE}/search",
             params={
@@ -891,12 +963,16 @@ def resolve_by_isrc(isrc: str, albums_store: Albums) -> Track | None:
 
     Designed for the widget CLI where the ISRC was just picked from a Deezer
     search the user explicitly confirmed. Returns ``None`` if Deezer can't
-    find the ISRC.
+    find the ISRC (or it is malformed). Raises ``DeezerUnavailableError``
+    when Deezer can't answer (network, outage, circuit breaker open) — a
+    transient condition, not "not found".
     """
-    clean = (isrc or "").strip().upper()
+    clean = clean_isrc(isrc)
     if not clean:
         return None
-    data = deezer_get(f"/track/isrc:{clean}")
+    outcome, data = _deezer_fetch(f"/track/isrc:{clean}")
+    if outcome == "unavailable":
+        raise DeezerUnavailableError(f"Deezer unavailable for ISRC {clean}")
     if not data or "error" in data:
         return None
     album_id = data.get("album", {}).get("id", 0)
@@ -1234,27 +1310,24 @@ def search_album_editions(
             if is_compilation or not is_match(primary, alb_artist, "artist"):
                 continue
             seen_ids.add(alb_id)
-
-            # Get year from cache or API
-            year = ""
-            if albums_store:
-                cached = albums_store.get(alb_id)
-                if cached:
-                    year = cached.get("year", "")
-            if not year:
-                alb_data = deezer_get(f"/album/{alb_id}")
-                if alb_data:
-                    year = (alb_data.get("release_date") or "")[:4]
-
+            cached = albums_store.get(alb_id) if albums_store else None
             results.append(
                 {
                     "album_id": alb_id,
                     "title": alb_title,
                     "artist": alb_artist,
                     "nb_tracks": alb.get("nb_tracks", 0),
-                    "year": year,
+                    "year": (cached or {}).get("year", ""),
                 }
             )
+
+    # Missing years fetched in parallel (one /album call each, cached)
+    missing = [item for item in results if not item["year"]]
+    if missing:
+        with ThreadPoolExecutor(max_workers=_PREFETCH_WORKERS) as pool:
+            years = pool.map(_album_year, [item["album_id"] for item in missing])
+            for item, year in zip(missing, years, strict=True):
+                item["year"] = year
 
     # Keep an artist's plain/original album ahead of named reissues while
     # preserving Deezer's order among otherwise equivalent editions.
@@ -1265,6 +1338,64 @@ def search_album_editions(
             _is_named_reissue(item.get("title", "")),
         ),
     )
+
+
+def _album_year(album_id: int) -> str:
+    """Release year of a Deezer album ("" if unknown)."""
+    album_data = deezer_get(f"/album/{album_id}")
+    return (album_data.get("release_date") or "")[:4] if album_data else ""
+
+
+def _is_truncated(album_data: dict) -> bool:
+    """True when a cached tracklist is (probably) missing pages.
+
+    A partial fetch (a later page failed) is always refetched. Otherwise only
+    lists of exactly one page size (50 legacy, 100 current) for bigger albums
+    qualify (a shorter list usually means region-unavailable tracks). Fully
+    paginated lists carry ``_tracklist_complete``: never refetched.
+    """
+    if album_data.get("_tracklist_complete"):
+        return False
+    if album_data.get("_tracklist_partial"):
+        return True
+    total = album_data.get("total_tracks")
+    tracklist = album_data.get("_tracklist")
+    return (
+        isinstance(total, int)
+        and isinstance(tracklist, list)
+        and len(tracklist) in (_LEGACY_TRACKLIST_PAGE, _TRACKLIST_LIMIT)
+        and total > len(tracklist)
+    )
+
+
+def _store_tracklist(album_data: dict, tracks_data: list[dict], complete: bool) -> None:
+    """Cache a tracklist with its completeness flag (partial → refetched later)."""
+    album_data["_tracklist"] = tracks_data
+    album_data["_tracklist_complete"] = complete
+    if complete:
+        album_data.pop("_tracklist_partial", None)
+    else:
+        album_data["_tracklist_partial"] = True
+
+
+def _fetch_tracklist_pages(album_id: int) -> tuple[list[dict], bool] | None:
+    """Fetch every page of /album/{id}/tracks → (tracks, complete).
+
+    None if the first page fails; complete=False when a later page failed or
+    the page bound was hit. Only ``next`` URLs on api.deezer.com are followed.
+    """
+    endpoint = f"/album/{album_id}/tracks?limit={_TRACKLIST_LIMIT}"
+    tracks_data: list[dict] = []
+    for page in range(_TRACKLIST_MAX_PAGES):
+        payload = deezer_get(endpoint)
+        if not payload:
+            return None if page == 0 else (tracks_data, False)
+        tracks_data.extend(payload.get("data", []))
+        next_url = str(payload.get("next") or "")
+        if not next_url.startswith(f"{_DEEZER_BASE}/"):
+            return tracks_data, True
+        endpoint = next_url[len(_DEEZER_BASE) :]
+    return tracks_data, False
 
 
 def _is_named_reissue(title: str) -> bool:
@@ -1294,12 +1425,9 @@ def get_remote_cover_dimensions(cover_url: str) -> tuple[int, int]:
     if not cover_url:
         return (0, 0)
     try:
-        response = _SESSION.get(
-            cover_url,
-            timeout=_REQUEST_TIMEOUT,
-            stream=True,
-            headers={**_HEADERS, "Range": "bytes=0-4095"},
-        )
+        response = _get_cover_response(cover_url, {**_HEADERS, "Range": "bytes=0-4095"})
+        if response is None:
+            return (0, 0)
         response.raise_for_status()
         chunk = next(response.iter_content(chunk_size=4096), b"")
         response.close()
@@ -1309,28 +1437,103 @@ def get_remote_cover_dimensions(cover_url: str) -> tuple[int, int]:
 
 
 def download_cover_file(cover_url: str, tmp_dir: str, name: str = "modify") -> str:
-    """Download a cover image to tmp_dir. Returns file path or empty string."""
-    if not cover_url:
-        return ""
-    try:
-        import os  # noqa: PLC0415
+    """Download a cover image to tmp_dir. Returns file path or empty string.
 
-        response = _SESSION.get(cover_url, timeout=_REQUEST_TIMEOUT)
-        response.raise_for_status()
-        ext = ".png" if "png" in response.headers.get("content-type", "") else ".jpg"
-        path = os.path.join(tmp_dir, f"{name}{ext}")
-        os.makedirs(tmp_dir, exist_ok=True)
-        with open(path, "wb") as fh:
-            fh.write(response.content)
-        return path
-    except (requests.ConnectionError, requests.Timeout, requests.HTTPError, OSError):
+    https only, from known CDNs (Deezer, Apple), streamed with a size cap,
+    written to ``.part`` then renamed once the bytes are a real JPEG/PNG — a
+    corrupt or HTML body never lands where the album's tracks would reuse it.
+    """
+    if not cover_url or not _is_trusted_cover_url(cover_url):
+        if cover_url:
+            _log_cover_refused(cover_url, "untrusted_url")
         return ""
+    part_path = ""
+    try:
+        response = _get_cover_response(cover_url, None)
+        if response is None:
+            _log_cover_refused(cover_url, "redirect_refused")
+            return ""
+        response.raise_for_status()
+        final_url = getattr(response, "url", cover_url)
+        if isinstance(final_url, str) and not _is_trusted_cover_url(final_url):
+            _log_cover_refused(final_url, "redirected")
+            return ""
+        os.makedirs(tmp_dir, exist_ok=True)
+        part_path = os.path.join(tmp_dir, f"{name}.part")
+        size = 0
+        head = b""
+        with open(part_path, "wb") as file_handle:
+            for chunk in response.iter_content(chunk_size=_COVER_CHUNK):
+                size += len(chunk)
+                if size > _COVER_MAX_BYTES:
+                    raise ValueError("cover too large")
+                if len(head) < 8:
+                    head += chunk[: 8 - len(head)]
+                file_handle.write(chunk)
+        if head.startswith(_PNG_MAGIC):
+            ext = ".png"
+        elif head.startswith(_JPEG_MAGIC):
+            ext = ".jpg"
+        else:
+            raise ValueError("not an image")
+        path = os.path.join(tmp_dir, f"{name}{ext}")
+        os.replace(part_path, path)
+        return path
+    except (requests.RequestException, OSError, ValueError) as exc:
+        if part_path:
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        _log_cover_refused(cover_url, type(exc).__name__)
+        return ""
+
+
+def _is_trusted_cover_url(url: str) -> bool:
+    """https + host under one of the known cover CDNs."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        return False
+    return any(host == domain or host.endswith(f".{domain}") for domain in _COVER_HOSTS)
+
+
+def _get_cover_response(url: str, headers: dict | None) -> requests.Response | None:
+    """GET a cover with redirects followed by hand, each hop validated first.
+
+    None when the URL or a redirect target isn't a trusted cover CDN, or after
+    ``_COVER_MAX_REDIRECTS`` hops. Network errors propagate (RequestException).
+    """
+    current = url
+    for _hop in range(_COVER_MAX_REDIRECTS + 1):
+        if not _is_trusted_cover_url(current):
+            return None
+        response = _SESSION.get(
+            current,
+            timeout=_REQUEST_TIMEOUT,
+            stream=True,
+            allow_redirects=False,
+            headers=headers,
+        )
+        if response.status_code not in _REDIRECT_STATUSES:
+            return response
+        location = str(response.headers.get("Location") or "")
+        response.close()
+        current = urllib.parse.urljoin(current, location)
+    return None
+
+
+def _log_cover_refused(url: str, reason: str) -> None:
+    """Log a cover download that was refused or failed."""
+    from music_manager.core.logger import log_event  # noqa: PLC0415
+
+    log_event("cover_download_refused", url=url[:200], reason=reason)
 
 
 # ── HTTP ───────────────────────────────────────────────────────────────────
 
 
-_API_CACHE: dict[str, dict | None] = {}
+_API_CACHE: OrderedDict[str, dict | None] = OrderedDict()  # true LRU
 _CACHE_LOCK = threading.Lock()
 _CACHE_MAX_SIZE = 2000
 
@@ -1353,16 +1556,37 @@ def deezer_get(endpoint: str) -> dict | None:
     Deezer budget and the second one gets throttled through no fault of its
     own. Deezer's quota window is a few seconds — waiting beats giving up.
     """
+    return _deezer_fetch(endpoint)[1]
+
+
+def deezer_get_checked(endpoint: str) -> tuple[str, dict | None]:
+    """Same as ``deezer_get`` but says why there's no data.
+
+    Returns ("ok", data), ("not_found", None) or ("unavailable", None) —
+    network error, outage, quota exhausted or open circuit breaker. Callers
+    reporting to the user must not present an outage as "not on Deezer".
+    """
+    return _deezer_fetch(endpoint)
+
+
+def _deezer_fetch(endpoint: str) -> tuple[str, dict | None]:
+    """deezer_get with the outcome: ("ok" | "not_found" | "unavailable", data).
+
+    "unavailable" covers network errors, outages, exhausted transient
+    retries and an open circuit breaker.
+    """
     global _consecutive_failures  # noqa: PLW0603
 
     with _CACHE_LOCK:
         if endpoint in _API_CACHE:
-            return _API_CACHE[endpoint]
+            _API_CACHE.move_to_end(endpoint)
+            cached = _API_CACHE[endpoint]
+            return ("ok" if cached is not None else "not_found"), cached
 
         # Circuit breaker: skip if too many recent failures
         if _consecutive_failures >= _CIRCUIT_BREAKER_THRESHOLD:
             if time.time() < _circuit_open_until:
-                return None
+                return "unavailable", None
             # Cooldown expired — try again
             _consecutive_failures = 0
 
@@ -1374,25 +1598,25 @@ def deezer_get(endpoint: str) -> dict | None:
                 time.sleep(_DEEZER_RETRY_BACKOFF * (attempt + 1))
                 continue
             _record_deezer_failure(endpoint, duration_ms, detail)
-            return None
+            return "unavailable", None
 
         if outcome == "failed":
             _record_deezer_failure(endpoint, duration_ms, detail)
-            return None
+            return "unavailable", None
 
         if outcome == "not_found":
             # Cache genuine "not found" to avoid re-fetching those endpoints
             _cache_deezer(endpoint, None)
             # "not found" is normal Deezer behavior, not an error — don't log
-            return None
+            return "not_found", None
 
         _cache_deezer(endpoint, data)
         # Only log slow requests (>2s) — normal requests are too frequent
         if duration_ms > 2000:
             _log_deezer(endpoint, duration_ms, 200)
-        return data
+        return "ok", data
 
-    return None
+    return "unavailable", None  # pragma: no cover
 
 
 def _deezer_attempt(endpoint: str) -> tuple[str, dict | None, int, str]:
@@ -1421,7 +1645,9 @@ def _deezer_attempt(endpoint: str) -> tuple[str, dict | None, int, str]:
                 return "transient", None, duration_ms, "quota"
             return "not_found", None, duration_ms, ""
         return "ok", data, duration_ms, ""
-    except (requests.ConnectionError, requests.Timeout) as exc:
+    except (requests.RequestException, ValueError) as exc:
+        # RequestException: connection, timeout, SSL, chunked encoding,
+        # redirect loops. ValueError: HTML maintenance page served as 200.
         duration_ms = int((time.monotonic() - t0) * 1000)
         return "failed", None, duration_ms, type(exc).__name__
 
@@ -1450,10 +1676,10 @@ def _cache_deezer(endpoint: str, data: dict | None) -> None:
 
     with _CACHE_LOCK:
         _consecutive_failures = 0
-        if len(_API_CACHE) >= _CACHE_MAX_SIZE:
-            oldest = next(iter(_API_CACHE))
-            del _API_CACHE[oldest]
         _API_CACHE[endpoint] = data
+        _API_CACHE.move_to_end(endpoint)
+        while len(_API_CACHE) > _CACHE_MAX_SIZE:
+            _API_CACHE.popitem(last=False)  # least recently used
 
 
 def _is_transient_deezer_error(data: dict) -> bool:

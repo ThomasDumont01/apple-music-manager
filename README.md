@@ -4,60 +4,74 @@ Import de morceaux dans Apple Music avec pochettes HD et audio officiel.
 
 ```
 Music Manager                                502 pistes · 34 albums
+──────────────────────────────────────────────────────────────────
 
-  ─── Pistes ──────────────────────────────────────────────────────
+  ❯ ▶ Identifier la bibliothèque                       12 à identifier
 
-  ❯ requetes                                                  4/12
-    ma_playlist                                                  ✓
+  ── Pistes ───────────────────────────────────────────────────────
+      requetes                                                  4/12
+      ma_playlist                                                  ✓
 
-  ─── Playlists ───────────────────────────────────────────────────
+  ── Playlists ────────────────────────────────────────────────────
+      road_trip                                                  0/8
 
-    road_trip                                                  0/8
+      Tout traiter
 
-  ───
-    Outils
-    Maintenance
-    Aide
+      Outils
+      Maintenance
+      Aide
 
-↑↓  naviguer    ⏎  sélectionner    esc  quitter
+↑↓ naviguer  ·  ⏎ choisir  ·  esc quitter
 ```
 
 ## Download
 
-**[Telecharger la derniere version](https://github.com/ThomasDumont01/apple-music-manager/releases/latest)**
+**[Télécharger la dernière version](https://github.com/ThomasDumont01/apple-music-manager/releases/latest)**
 
-## Fonctionnalites
+## Fonctionnalités
 
-- **Importer des pistes** depuis un fichier CSV (export Spotify/Deezer/playlist)
-- **Identifier la bibliotheque** : lier vos morceaux Apple Music a Deezer pour enrichir les metadonnees
-- **Corriger les metadonnees** : titre, artiste, album, pochette HD (3000x3000)
-- **Réinitialiser toutes les pochettes** : reappliquer en une fois la pochette de reference a toutes les pistes identifiees
-- **Completer les albums** : importer les pistes manquantes d'albums partiels
-- **Fusionner les albums** : rattacher jusqu'a trois pistes locales d'une edition a un album deja present apres verification par ISRC, proposer les editions ambiguës et signaler les editions proches
-- **Trouver les doublons** : detecter les copies exactes et les versions proches a verifier (acoustique, live, remaster...)
-- **Modifier une piste** : changer d'edition, de pochette, re-telecharger l'audio
-- **Exporter une playlist** : sauvegarder vos playlists Apple Music en CSV
-- **Widget bureau** (optionnel) : recherche, import et lecture depuis le bureau, via Ubersicht
+Menu principal :
 
-## Pre-requis
+- **Identifier la bibliothèque** : relier tes morceaux Apple Music à Deezer pour enrichir les métadonnées (affiché tant qu'il reste des pistes à identifier)
+- **Fichiers CSV** (sections *Pistes* et *Playlists*) : importer un fichier en le sélectionnant ; **Tout traiter** les enchaîne
 
-- **macOS 10.15** (Catalina) ou plus recent
-- **Apple Music** installee (l'app l'ouvre automatiquement au lancement)
-- **Connexion internet** pour la recherche de metadonnees et le telechargement
+Outils :
+
+- **Modifier une piste** : changer d'édition, de pochette, retélécharger ou remplacer l'audio, modifier les métadonnées
+- **Compléter les albums** : importer les pistes manquantes d'albums partiels
+- **Fusionner les albums** : rattacher des pistes isolées (singles, EP courts) à l'album déjà présent, après vérification des identifiants ; les éditions ambiguës te sont proposées
+- **Corriger les métadonnées** : titre, artiste, album, genre, numéros, pochette HD (3000×3000), contenu explicite
+- **Réinitialiser toutes les pochettes** : réappliquer en une fois la pochette de référence à toutes les pistes identifiées
+- **Trouver les doublons** : copies exactes et versions proches à vérifier (acoustique, live, remaster…)
+- **Exporter une playlist** : sauvegarder tes playlists Apple Music en CSV
+
+Maintenance :
+
+- **Relancer les imports échoués**
+- **Déplacer le dossier de données**
+- **Supprimer toutes les données** (ta bibliothèque Apple Music n'est pas touchée)
+
+Et en option, un **widget bureau** (Übersicht) : recherche, import et lecture depuis le bureau.
+
+## Prérequis
+
+- **macOS 10.15** (Catalina) ou plus récent
+- **Apple Music** installée (l'app l'ouvre automatiquement au lancement)
+- **Connexion internet** pour la recherche de métadonnées et le téléchargement
 
 ## Installation
 
-### Via le DMG (recommande)
+### Via le DMG (recommandé)
 
-1. Telecharger le fichier `.dmg` depuis les [Releases](https://github.com/ThomasDumont01/apple-music-manager/releases/latest)
+1. Télécharger le fichier `.dmg` depuis les [Releases](https://github.com/ThomasDumont01/apple-music-manager/releases/latest)
 2. Ouvrir le DMG
-3. Clic sur **Installer Music Manager**. L'app n'est pas signee Apple, macOS peu bloquer le lancement. Si c'est le cas : **Reglages Systeme → Confidentialite et securite → Autoriser quand meme → Relancer le dmg**
+3. Clic sur **Installer Music Manager**. L'app n'est pas signée par Apple, macOS peut bloquer le lancement. Si c'est le cas : **Réglages Système → Confidentialité et sécurité → Autoriser quand même → relancer le DMG**
 4. L'installation est automatique (~2 minutes) :
    - Installe Homebrew si absent
    - Installe ffmpeg et yt-dlp via brew
    - Installe Music Manager dans `/Applications`
-   - Installe le widget Ubersicht si Ubersicht est present
-5. L'app s'ouvre automatiquement a la fin
+   - Installe le widget Übersicht si Übersicht est présent
+5. L'app s'ouvre automatiquement à la fin
 
 ### Via la ligne de commande
 
@@ -69,44 +83,44 @@ music-manager
 
 ## Widget bureau (optionnel)
 
-Un widget [Ubersicht](https://tracesof.net/uebersicht/) pose Music Manager
-directement sur le bureau : recherche Deezer (morceaux et playlists), apercu
-et import, depot de CSV Exportify, suivi d'import en direct et lecture
-Apple Music.
+Un widget [Übersicht](https://tracesof.net/uebersicht/) pose Music Manager
+directement sur le bureau : recherche Deezer (morceaux et playlists), aperçu
+et import, dépôt de CSV Exportify, suivi d'import en direct et lecture
+Apple Music. Il suit le thème clair/sombre de macOS.
 
-Le widget pilote l'application installee — il ne duplique aucune logique.
+Le widget pilote l'application installée — il ne duplique aucune logique.
 
 **Installation**
 
-1. Installer [Ubersicht](https://tracesof.net/uebersicht/) et le lancer une fois
+1. Installer [Übersicht](https://tracesof.net/uebersicht/) et le lancer une fois
 2. Lancer :
 
 ```bash
 music-manager install-widget
 ```
 
-3. Menu Ubersicht -> **Refresh all widgets**
+3. Menu Übersicht → **Refresh all widgets**
 
-Si vous installez Ubersicht *avant* le DMG, l'installeur pose le widget tout
-seul. La commande est idempotente : relancez-la apres chaque mise a jour pour
-garder le widget synchronise avec l'application. Un widget que vous auriez
-modifie a la main est sauvegarde en `.jsx.bak` avant remplacement.
+Si tu installes Übersicht *avant* le DMG, l'installeur pose le widget tout
+seul. La commande est idempotente : relance-la après chaque mise à jour pour
+garder le widget synchronisé avec l'application. Un widget que tu aurais
+modifié à la main est sauvegardé en `.jsx.bak` avant remplacement.
 
-**Ou vivent les fichiers**
+**Où vivent les fichiers**
 
-Le widget et son cache de pochettes sont copies dans le dossier de widgets
-declare par Ubersicht (par defaut
+Le widget et son cache de pochettes sont copiés dans le dossier de widgets
+déclaré par Übersicht (par défaut
 `~/Library/Application Support/Übersicht/widgets/`). Pour forcer un autre
-emplacement, definir `MUSIC_MANAGER_WIDGET_ASSETS_DIR`.
+emplacement, définir `MUSIC_MANAGER_WIDGET_ASSETS_DIR`.
 
 ## Premier lancement
 
 Au premier lancement, Music Manager :
 
-1. **Presente les fonctionnalites** et explique le fonctionnement
-2. **Verifie les dependances** (ffmpeg, yt-dlp, Apple Music)
-3. **Scanne votre bibliotheque** Apple Music
-4. **Identifie vos pistes** en lisant les identifiants audio et en les resolvant sur Deezer
+1. **Présente les fonctionnalités** et explique le fonctionnement
+2. **Vérifie les dépendances** (ffmpeg, yt-dlp, Apple Music) — si tout va bien, il enchaîne tout seul
+3. **Scanne ta bibliothèque** Apple Music
+4. **Identifie tes pistes** en lisant leurs identifiants audio et en les retrouvant sur Deezer
 
 ## Utilisation
 
@@ -115,17 +129,21 @@ Au premier lancement, Music Manager :
 | Touche | Action |
 |--------|--------|
 | `↑` `↓` | Naviguer dans les menus |
-| `⏎` | Selectionner / Confirmer |
-| `esc` | Retour / Quitter |
-| `espace` | Cocher / Decocher |
-| `s` | Passer un element |
-| `p` | Previsualiser (ecouter 30s / voir pochette) |
+| `⏎` | Choisir / Confirmer |
+| `esc` | Retour (sur le menu principal : demande avant de quitter ; pendant un import : demande avant d'interrompre) |
+| `espace` | Cocher / Décocher |
+| `a` | Tout cocher |
+| `s` | Passer un élément |
+| `p` | Prévisualiser (écouter 30 s / voir la pochette) |
+
+Les suppressions demandent toujours une confirmation, curseur placé sur **Annuler**.
 
 ### Importer des pistes
 
-1. Placez vos fichiers CSV dans le dossier Music Manager
-2. Selectionnez **Importer des pistes** dans le menu
-3. Music Manager cherche chaque piste sur Deezer, telecharge l'audio depuis YouTube, et l'importe dans Apple Music avec les metadonnees et la pochette HD
+1. Place tes fichiers CSV dans le dossier de données Music Manager (les playlists dans le sous-dossier `playlists/`)
+2. Sélectionne le fichier dans le menu principal (ou **Tout traiter**)
+3. Music Manager cherche chaque piste sur Deezer, télécharge l'audio depuis YouTube et l'importe dans Apple Music avec les métadonnées et la pochette HD
+4. Les pistes incertaines sont regroupées dans **À vérifier** : tu choisis l'édition, ou tu les gardes pour plus tard
 
 ### Format CSV
 
@@ -135,54 +153,54 @@ Bohemian Rhapsody,Queen,A Night at the Opera
 Imagine,John Lennon,Imagine
 ```
 
-Les exports Spotify (via [Exportify](https://exportify.net)) et Deezer sont automatiquement convertis.
+Les exports Spotify (via [Exportify](https://exportify.app)) et Deezer sont automatiquement convertis.
 
-## Dependances systeme
+## Dépendances système
 
 | Outil | Usage | Installation |
 |-------|-------|-------------|
 | ffmpeg | Conversion audio | `brew install ffmpeg` |
-| yt-dlp | Telechargement audio | `brew install yt-dlp` |
-| afplay | Previsualisation (inclus dans macOS) | — |
+| yt-dlp | Téléchargement audio | `brew install yt-dlp` |
+| afplay | Prévisualisation (inclus dans macOS) | — |
 
-## Donnees
+## Données
 
-Toutes les donnees sont stockees **localement** :
+Toutes les données sont stockées **localement** :
 
 - **Configuration** : `~/.config/music_manager/config.json`
-- **Donnees** : dossier choisi au premier lancement
-- **Aucune donnee** n'est envoyee a des serveurs tiers
+- **Données** : dossier choisi au premier lancement
+- **Aucune donnée** n'est envoyée à des serveurs tiers
 
-## Depannage
+## Dépannage
 
-### Apple Music ne repond pas
+### Apple Music ne répond pas
 
-Ouvrez l'app Music (dans le Dock ou Applications), puis relancez Music Manager.
+Ouvre l'app Musique (dans le Dock ou Applications), puis relance Music Manager.
 
-### Import echoue sur certaines pistes
+### Import échoué sur certaines pistes
 
-Certaines pistes peuvent echouer si :
-- La piste n'existe pas sur Deezer (orthographe differente, titre rare)
+Certaines pistes peuvent échouer si :
+- La piste n'existe pas sur Deezer (orthographe différente, titre rare)
 - YouTube n'a pas de version audio officielle
-- La duree ne correspond pas (protection contre les mauvais matches)
+- La durée ne correspond pas (protection contre les mauvaises correspondances)
 
-Ces pistes passent en **revue manuelle** ou vous pouvez choisir parmi les alternatives proposees.
+Ces pistes passent dans **À vérifier**, où tu peux choisir parmi les alternatives proposées. **Maintenance → Relancer les imports échoués** les retente.
 
-### Tous les imports echouent avec "Apple Music a refuse ..."
+### Tous les imports échouent avec « Apple Music a refusé … »
 
-Apple Music copie le fichier dans son dossier Musique avant de l'ajouter a
-la bibliotheque. Si ce dossier est introuvable, la copie echoue, aucune
-piste n'est ajoutee et l'import s'arrete la. Apple Music affiche alors une
-notification du type *"Echec de la tentative de copie sur le disque"*, avec
+Apple Music copie le fichier dans son dossier Musique avant de l'ajouter à
+la bibliothèque. Si ce dossier est introuvable, la copie échoue, aucune
+piste n'est ajoutée et l'import s'arrête là. Apple Music affiche alors une
+notification du type *« Échec de la tentative de copie sur le disque »*, avec
 parfois un nom de disque vide.
 
-Verifiez ou pointe le reglage : **Musique -> Reglages -> Fichiers ->
-Emplacement du dossier Musique**. Si le dossier indique n'existe plus
-(disque externe debranche, dossier renomme ou deplace), corrigez-le, ou
-recreez le dossier manquant.
+Vérifie où pointe le réglage : **Musique → Réglages → Fichiers →
+Emplacement du dossier Musique**. Si le dossier indiqué n'existe plus
+(disque externe débranché, dossier renommé ou déplacé), corrige-le, ou
+recrée le dossier manquant.
 
-Attention : ne renommez pas un dossier qui contient deja vos fichiers
-audio, vos pistes deviendraient introuvables dans Apple Music.
+Attention : ne renomme pas un dossier qui contient déjà tes fichiers
+audio, tes pistes deviendraient introuvables dans Apple Music.
 
 ## Licence
 

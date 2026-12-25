@@ -3,6 +3,8 @@
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from music_manager.core.config import Paths
 from music_manager.core.models import Track
 from music_manager.pipeline.importer import import_resolved_track
@@ -11,6 +13,16 @@ from music_manager.services.tracks import Tracks
 from music_manager.services.youtube import ERROR_BLOCKED, DownloadError
 
 _PATCH = "music_manager.pipeline.importer"
+
+
+@pytest.fixture(autouse=True)
+def _no_cover_fallback():
+    """The cover fallback (iTunes re-query) is covered by its own tests."""
+    with (
+        patch("music_manager.services.resolver.download_cover_file", return_value=""),
+        patch("music_manager.services.resolver.search_itunes_covers", return_value=[]),
+    ):
+        yield
 
 
 def _track(**overrides) -> Track:
